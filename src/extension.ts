@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { findingsFor, findingsPath } from './agentReview';
+import { briefDir, briefFor, briefPath, requestPath } from './brief';
 import { excludeLocally } from './gitExclude';
 import type { AgentRoute } from './agent';
 import { Controller, type Host } from './controller';
@@ -284,9 +285,9 @@ function open(context: vscode.ExtensionContext, key?: string): void {
       if (msg.type !== 'state') return;
       const st = msg.state;
       // Whatever the panel learns about the queue (after a refresh, approve or merge) updates the sidebar too.
-      if (!st.loading && st.view === 'queue') tree.setQueue(st.queue);
+      if (!st.loading) tree.setQueue(st.queue);
       // The tab says what's open, like any editor tab; the sidebar marks the open PR.
-      if (panel) panel.title = st.view === 'pr' && st.pr ? `#${st.pr.number} ${st.pr.title}` : 'Review queue';
+      if (panel) panel.title = 'Review Desk';
       if (st.view === 'pr' && st.pr) tree.reveal(prKey(st.pr));
     },
     openFile: async (repo, path, line) => {
@@ -309,6 +310,23 @@ function open(context: vscode.ExtensionContext, key?: string): void {
       await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(root, '.review-desk'));
       watchFindings(context, root);
       return vscode.Uri.joinPath(root, findingsPath(repo, number)).fsPath;
+    },
+    readBrief: async (repo, number) => {
+      const root = await rootOf(repo);
+      if (!root) return null;
+      watchBriefs(context, root);
+      try { return JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, briefPath(repo, number))))); } catch { return null; }
+    },
+    briefFile: async (repo, number) => {
+      const root = await briefFolder(context, repo, number);
+      return root ? vscode.Uri.joinPath(root, briefPath(repo, number)).fsPath : null;
+    },
+    writeRequest: async (repo, number, request) => {
+      const root = await briefFolder(context, repo, number);
+      if (!root) return null;
+      const file = vscode.Uri.joinPath(root, requestPath(repo, number));
+      await vscode.workspace.fs.writeFile(file, new TextEncoder().encode(`${JSON.stringify(request, null, 2)}\n`));
+      return { brief: vscode.Uri.joinPath(root, briefPath(repo, number)).fsPath, request: file.fsPath };
     },
   };
   const store = { get: <T>(key: string) => context.workspaceState.get<T>(key), set: (key: string, value: unknown) => context.workspaceState.update(key, value) };
@@ -487,6 +505,32 @@ function watchFindings(context: vscode.ExtensionContext, root: vscode.Uri): void
     try { raw = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))); } catch { return; } // half-written: wait for the next change
     if (!controller) open(context);
     await controller?.importFindings(at, raw);
+  };
+  context.subscriptions.push(watcher, watcher.onDidCreate(load), watcher.onDidChange(load));
+}
+
+/** A PR's folder under .review-desk in its repo, made if needed and kept out of git; undefined when the repo isn't open here. */
+async function briefFolder(context: vscode.ExtensionContext, repo: string, number: number): Promise<vscode.Uri | undefined> {
+  const root = await rootOf(repo);
+  if (!root) return undefined;
+  await excludeReviewDesk(root);
+  await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(root, briefDir(repo, number)));
+  watchBriefs(context, root);
+  return root;
+}
+
+/** Watches a repo's briefs; one that appears or changes shows on its PR if that PR is open in the panel. */
+function watchBriefs(context: vscode.ExtensionContext, root: vscode.Uri): void {
+  const key = `briefs:${root.fsPath}`;
+  if (watched.has(key)) return;
+  watched.add(key);
+  const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '.review-desk/*/brief.json'));
+  const load = async (uri: vscode.Uri) => {
+    const at = briefFor(uri.fsPath);
+    if (!at) return;
+    let raw: unknown;
+    try { raw = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))); } catch { return; } // half-written: wait for the next change
+    await controller?.importBrief(at, raw);
   };
   context.subscriptions.push(watcher, watcher.onDidCreate(load), watcher.onDidChange(load));
 }

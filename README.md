@@ -2,6 +2,30 @@
 
 A VS Code panel for reviewing pull requests that coding agents wrote. It puts what changed, what the checks found, and what's left for you in one place beside the code.
 
+## 1.0, in progress
+
+The panel is being rebuilt as one screen: the pull request list, the selected pull request's brief, and your request in a bar along the bottom. A brief is what the agents found, already sorted: the decisions only you can make, with their options, and the findings they fixed or ruled out, which you can overrule.
+
+What works on this branch:
+
+- **The list**, grouped by priority, repository or milestone. Nothing is ever hidden.
+- **The brief**: one Decisions list, one row open at a time, options with a recommendation where the agents have one, and "Something else" for your own instruction.
+- **Your request**: every decision and ready fix in one request per pull request. **Send to Claude** hands it to your agent.
+- **Prepare brief** on a pull request that has none, and **Merge** on one that is ready.
+
+The record for a pull request is two files in its repo, under `.review-desk/<owner>__<repo>-<number>/` (kept out of git through the repo's local excludes):
+
+| File | Written by | What it holds |
+| --- | --- | --- |
+| `brief.json` | Your agent | The findings, sorted into decisions and handled items |
+| `request.json` | Review Desk | What you decided, and what to apply, skip or reopen |
+
+Each file has one writer, so neither side overwrites the other, and any chat can pick a pull request up from the two files. Review Desk watches `brief.json` and shows it when it changes. `src/brief.ts` has the format, the checks a brief goes through before it is shown, and the prompts.
+
+The sections below describe 0.1. They are being replaced as 1.0 lands; the diff viewer, conversation and line comments are no longer in the panel.
+
+## 0.1
+
 This is phase 1 of five: a read-only review panel on GitHub data. The agent steps from the [prototype](https://claude.ai/artifact/7obfCnVbNN1h7bRwmHMvpn) (rule-by-rule agent review, fix rounds, rule updates) come in later phases.
 
 ## What it does today
@@ -76,6 +100,7 @@ The extension host talks to GitHub; the webview only renders. `src/controller.ts
 | `src/extension.ts` | Commands, GitHub sign-in, the webview panel |
 | `src/github.ts` | GitHub REST and GraphQL calls |
 | `src/controller.ts` | Review state and the messages the webview sends |
+| `src/brief.ts` | The brief and the request: their files, the checks on what an agent wrote, and the prompts |
 | `src/agent.ts` | The prompt **Fix with agent** gives your AI agent |
 | `src/dependabot.ts` | The Dependabot commands behind **Close or ignore** |
 | `src/conversation.ts` | A PR's comments, reviews and line threads as one timeline |

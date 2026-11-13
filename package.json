@@ -2,7 +2,7 @@
   "name": "review-desk",
   "displayName": "Review Desk",
   "description": "Review agent-written pull requests beside the code: what changed, what the checks found, and what's left for you.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "calebksmith",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/calebksmith/review-desk" },

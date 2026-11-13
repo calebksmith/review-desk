@@ -182,6 +182,90 @@ export interface CommentAction {
   reviewer?: string;
 }
 
+/* ---------- The brief: what the agents found on a PR, sorted, with the decisions left for the developer ---------- */
+
+/** What a decision is about. The developer sees it as a plain label ("Confirmed defect", "Product question"). */
+export type DecisionKind = 'defect' | 'dispute' | 'product' | 'design' | 'conflict';
+
+/** One sentence of evidence and who it comes from ("Codex", "Claude", "The fix"). */
+export interface BriefLine { who: string; text: string }
+
+export interface BriefOption {
+  id: string;
+  title: string;
+  /** What choosing it does, in one line. */
+  detail: string;
+  /** The agents' pick. Left out where they can't judge (product and design questions). */
+  recommended?: boolean;
+}
+
+/** A finding only the developer can settle: the problem, why it matters, and the ways to resolve it. */
+export interface BriefDecision {
+  id: string;
+  kind: DecisionKind;
+  title: string;
+  why: string;
+  /** P0–P3, when the reviewer gave one. */
+  severity: number | null;
+  /** Who raised it and who checked it ("Found by Codex · Confirmed by Claude"). */
+  source: string;
+  options: BriefOption[];
+  evidence: BriefLine[];
+  /** Where in the code, as path:line. */
+  ref: string | null;
+}
+
+/** A finding the agents settled: a fix that's ready, or one ruled out with a drafted reply. The developer can overrule it. */
+export interface BriefHandled {
+  id: string;
+  kind: 'fix' | 'reply';
+  title: string;
+  /** "Fix ready · 4 lines", "Ruled out · reply drafted". */
+  outcome: string;
+  evidence: BriefLine[];
+}
+
+/** The record an agent writes for one PR. Review Desk reads it and never edits it. */
+export interface Brief {
+  repo: string;
+  number: number;
+  /** The commit it was written for; a different head means the brief is out of date. */
+  headSha: string;
+  updatedAt: string;
+  /** What the PR does, in one sentence. */
+  summary: string;
+  decisions: BriefDecision[];
+  handled: BriefHandled[];
+}
+
+/** Picking "Something else" on a decision: the developer's own instruction goes with it. */
+export const OTHER = 'other';
+
+/** What the developer has chosen on a brief and not sent yet. Kept per PR until the request goes out. */
+export interface Choices {
+  /** Decision id → option id, or OTHER. */
+  picks: Record<string, string>;
+  /** Decision id → the instruction typed for OTHER. */
+  notes: Record<string, string>;
+  /** Handled findings the developer overruled: a fix to skip, or a ruled-out finding to reopen. */
+  overruled: string[];
+}
+
+/** What Review Desk writes for the agent when the developer sends their request. The agent reads it and never edits it. */
+export interface DeskRequest {
+  repo: string;
+  number: number;
+  headSha: string;
+  sentAt: string;
+  decisions: { id: string; title: string; choice: string; instruction?: string }[];
+  /** Ids of ready fixes to apply and drafted replies to post. */
+  apply: string[];
+  /** Ids of ready fixes to leave alone. */
+  skip: string[];
+  /** Ids of ruled-out findings the developer wants fixed after all. */
+  reopen: string[];
+}
+
 /** A PR's identity across repos: "owner/name#123". */
 export const prKey = (p: { repo: string; number: number }): string => `${p.repo}#${p.number}`;
 
@@ -209,6 +293,12 @@ export interface HostState {
   blockerLabels: string[];
   /** The open PR's held-back comments, sent with the review. */
   drafts: Draft[];
+  /** The open PR's brief, when an agent has written one. */
+  brief: Brief | null;
+  /** What the developer has chosen on that brief so far. */
+  choices: Choices;
+  /** When the open PR's request was last sent to the agent; null once the brief has been updated since. */
+  sentAt: string | null;
   /** When what's on screen (the queue, or the open PR) last loaded from GitHub. */
   updatedAt: string | null;
   error: string | null;
@@ -246,4 +336,11 @@ export type FromWebview =
   | { type: 'commentNow'; draft: Omit<Draft, 'id' | 'from'> }
   | { type: 'resolveThread'; id: string }
   | { type: 'reviewWithAgent' }
-  | { type: 'dismissNotice' };
+  | { type: 'dismissNotice' }
+  /** Choose an option on a decision (OTHER for the developer's own instruction); the same option again clears it. */
+  | { type: 'pick'; decision: string; option: string }
+  | { type: 'note'; decision: string; text: string }
+  /** Overrule a handled finding (skip a fix, reopen a ruled-out finding), or take that back. */
+  | { type: 'overrule'; id: string }
+  | { type: 'sendRequest' }
+  | { type: 'prepareBrief' };

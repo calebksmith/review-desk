@@ -1,6 +1,7 @@
-import { parseKey, prKey, type CommentAction, type Draft, type FromWebview, type HostState, type MergeMethod, type PrDetail, type PrSummary, type ReviewEvent, type ToWebview } from './protocol';
+import { OTHER, parseKey, prKey, type Brief, type Choices, type CommentAction, type DeskRequest, type Draft, type FromWebview, type HostState, type MergeMethod, type PrDetail, type PrSummary, type ReviewEvent, type ToWebview } from './protocol';
 import { conflictPrompt, fixPrompt, threadPrompt, type AgentRoute } from './agent';
 import { parseFindings, reviewPrompt } from './agentReview';
+import { briefPrompt, buildRequest, canSend, EMPTY_CHOICES, parseBrief, requestPrompt } from './brief';
 import { closeOptions, type CloseOption } from './dependabot';
 import { markNew } from './conversation';
 import { inDiff } from './patch';
@@ -26,6 +27,12 @@ export interface Host {
    * or null when the repo isn't open here. Review Desk watches that file and calls importFindings.
    */
   findingsFile(repo: string, number: number): Promise<string | null>;
+  /** The brief an agent wrote for this PR, as parsed JSON; null when there's none or the repo isn't open here. */
+  readBrief(repo: string, number: number): Promise<unknown>;
+  /** Writes the developer's request beside the brief and says where both files are; null when the repo isn't open here. */
+  writeRequest(repo: string, number: number, request: DeskRequest): Promise<{ brief: string; request: string } | null>;
+  /** Where the agent should write this PR's brief; null when the repo isn't open here. Review Desk watches it and calls importBrief. */
+  briefFile(repo: string, number: number): Promise<string | null>;
 }
 
 /**
@@ -51,7 +58,7 @@ export class Controller {
   private readonly closed = new Set<string>();
 
   constructor(private readonly source: DataSource, private readonly store: Store, private readonly host: Host, private readonly label = '', actions: CommentAction[] = [], blockerLabels: string[] = DEFAULT_BLOCKER_LABELS) {
-    this.state = { scope: source.scope, user: '', sample: source.sample, view: 'queue', queue: [], pr: null, loading: true, busy: null, bulk: null, notice: null, actions, blockerLabels, drafts: [], updatedAt: null, error: null };
+    this.state = { scope: source.scope, user: '', sample: source.sample, view: 'queue', queue: [], pr: null, loading: true, busy: null, bulk: null, notice: null, actions, blockerLabels, drafts: [], brief: null, choices: EMPTY_CHOICES, sentAt: null, updatedAt: null, error: null };
   }
 
   get snapshot(): HostState { return this.state; }
@@ -60,7 +67,8 @@ export class Controller {
     try {
       switch (msg.type) {
         case 'ready': this.push(); await this.loadQueue(); break;
-        case 'refresh': this.source.invalidate?.(); await (this.state.view === 'pr' && this.state.pr ? this.loadPr(this.state.pr) : this.loadQueue()); break;
+        // The list and the open PR are both on screen, so Refresh reloads both.
+        case 'refresh': { this.source.invalidate?.(); const open = this.state.view === 'pr' ? this.state.pr : null; await this.loadQueue(!!open); if (open) await this.loadPr(open); break; }
         case 'openPr': { const at = parseKey(msg.key); if (at) await this.loadPr(at); break; }
         case 'back': this.set({ view: 'queue', pr: null }); await this.loadQueue(); break;
         case 'setViewed': await this.setViewed(msg.path, msg.viewed); break;
@@ -86,6 +94,12 @@ export class Controller {
         case 'resolveThread': await this.resolveThread(msg.id); break;
         case 'reviewWithAgent': await this.reviewWithAgent(); break;
         case 'dismissNotice': this.set({ notice: null }); break;
+        // The same option again clears the pick, so a decision can go back to undecided.
+        case 'pick': await this.choose((c) => { const { [msg.decision]: was, ...rest } = c.picks; return { ...c, picks: was === msg.option ? rest : { ...rest, [msg.decision]: msg.option } }; }); break;
+        case 'note': await this.choose((c) => ({ ...c, notes: { ...c.notes, [msg.decision]: msg.text } })); break;
+        case 'overrule': await this.choose((c) => ({ ...c, overruled: c.overruled.includes(msg.id) ? c.overruled.filter((x) => x !== msg.id) : [...c.overruled, msg.id] })); break;
+        case 'sendRequest': await this.sendRequest(); break;
+        case 'prepareBrief': await this.prepareBrief(); break;
       }
     } catch (err) {
       this.set({ loading: false, busy: null, error: message(err) });
@@ -138,7 +152,7 @@ export class Controller {
   }
 
   private async loadPr(at: { repo: string; number: number }, quiet = false): Promise<void> {
-    if (!quiet) this.set({ view: 'pr', loading: true, error: null, notice: null, pr: this.state.pr && prKey(this.state.pr) === prKey(at) ? this.state.pr : null });
+    if (!quiet) this.set({ view: 'pr', loading: true, error: null, notice: null, pr: this.state.pr && prKey(this.state.pr) === prKey(at) ? this.state.pr : null, ...(this.state.pr && prKey(this.state.pr) === prKey(at) ? {} : { brief: null, choices: EMPTY_CHOICES, sentAt: null }) });
     const load = ++this.loads;
     // Keyed by repo and number, so "new since you looked" survives switching between repos and the combined view.
     const key = `lastSeen:${prKey(at)}`;
@@ -152,7 +166,7 @@ export class Controller {
       const sinceReview = summary && isReReview(summary) && summary.myReviewSha ? summary.myReviewSha : null;
       since = { key: prKey(at), sinceSha: sinceReview ?? this.store.get<string>(key) ?? null, kind: sinceReview ? 'review' : 'look', seenAt: this.store.get<string>(atKey) ?? null };
     }
-    const [pr, me] = await Promise.all([this.source.getPr(at.repo, at.number, since.sinceSha), this.source.viewer()]);
+    const [pr, me, rawBrief] = await Promise.all([this.source.getPr(at.repo, at.number, since.sinceSha), this.source.viewer(), this.readBrief(at)]);
     if (pr.sinceLastLook) pr.sinceLastLook.kind = since.kind;
     // Overtaken while GitHub answered (you opened another PR, left this one, or approved it): this answer is the
     // older one, so it doesn't replace what's on screen, pull you back, or mark anything seen.
@@ -165,7 +179,73 @@ export class Controller {
     }
     const seenAt = since.seenAt;
     this.prAt = Date.now();
-    this.set({ pr: { ...pr, conversation: markNew(pr.conversation, seenAt, me), seenBefore: seenAt !== null }, drafts: this.store.get<Draft[]>(`drafts:${prKey(at)}`) ?? [], loading: false, updatedAt: new Date(this.prAt).toISOString() });
+    this.set({ pr: { ...pr, conversation: markNew(pr.conversation, seenAt, me), seenBefore: seenAt !== null }, drafts: this.store.get<Draft[]>(`drafts:${prKey(at)}`) ?? [], ...this.briefState(at, rawBrief), loading: false, updatedAt: new Date(this.prAt).toISOString() });
+  }
+
+  /** The samples carry their own briefs; a real one is a file in the PR's repo, which the host reads. */
+  private async readBrief(at: { repo: string; number: number }): Promise<unknown> {
+    try {
+      return (this.source.sample ? await this.source.getBrief?.(at.repo, at.number) : await this.host.readBrief(at.repo, at.number)) ?? null;
+    } catch {
+      return null; // no brief is a normal state, and a file that can't be read is treated the same
+    }
+  }
+
+  /** A PR's brief with what the developer chose on it. Choices for decisions the brief no longer has are dropped. */
+  private briefState(at: { repo: string; number: number }, raw: unknown): Pick<HostState, 'brief' | 'choices' | 'sentAt'> {
+    const key = prKey(at);
+    const brief = parseBrief(raw, at);
+    const saved = this.store.get<Choices>(`choices:${key}`) ?? EMPTY_CHOICES;
+    const sent = this.store.get<string>(`sent:${key}`) ?? null;
+    return { brief, choices: brief ? prune(saved, brief) : EMPTY_CHOICES, sentAt: answered(sent, brief) ? null : sent };
+  }
+
+  private async choose(change: (c: Choices) => Choices): Promise<void> {
+    const pr = this.state.pr;
+    if (!pr || !this.state.brief) return;
+    const choices = change(this.state.choices);
+    await this.store.set(`choices:${prKey(pr)}`, choices);
+    this.set({ choices });
+  }
+
+  /**
+   * Sends what the developer decided to their agent. The request is written beside the brief (when the repo is
+   * open here), so the prompt only has to point at the two files and any chat can pick the PR up from them.
+   */
+  private async sendRequest(): Promise<void> {
+    const pr = this.state.pr;
+    const brief = this.state.brief;
+    if (!pr || !brief || this.state.busy) return;
+    if (!canSend(brief, this.state.choices)) { this.host.post({ type: 'toast', text: 'Choose an option first.' }); return; }
+    const request = buildRequest(brief, this.state.choices);
+    const files = this.source.sample ? null : await this.host.writeRequest(pr.repo, pr.number, request);
+    const via = await this.host.askAgent(requestPrompt(pr, request, files));
+    await this.store.set(`sent:${prKey(pr)}`, request.sentAt);
+    this.set({ sentAt: request.sentAt });
+    this.host.post({ type: 'toast', text: via === 'clipboard' ? `Copied your request for ${this.ref(pr)} as a prompt. Paste it into your agent.` : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} with your request for ${this.ref(pr)}. Read it, then send it.` });
+  }
+
+  /** Asks the agent to write (or rewrite) the open PR's brief. */
+  private async prepareBrief(): Promise<void> {
+    const pr = this.state.pr;
+    if (!pr) return;
+    const file = this.source.sample ? null : await this.host.briefFile(pr.repo, pr.number);
+    const via = await this.host.askAgent(briefPrompt(pr, file));
+    const where = via === 'clipboard' ? 'Copied the brief request for' : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} to prepare the brief for`;
+    this.host.post({ type: 'toast', text: file ? `${where} ${this.ref(pr)}. It shows up here when it’s written.` : `${where} ${this.ref(pr)}. Open ${pr.repo} in VS Code to have the brief show up here.` });
+  }
+
+  /** A brief file appeared or changed: if its PR is the open one, show it. A brief newer than the last request answers it. */
+  async importBrief(at: { repo: string; number: number }, raw: unknown): Promise<void> {
+    const pr = this.state.pr;
+    if (!pr || prKey(pr) !== prKey(at)) return;
+    const next = this.briefState(at, raw);
+    if (!next.brief) return; // half-written or not a brief: keep what's on screen
+    const was = this.state.brief;
+    if (was && was.updatedAt === next.brief.updatedAt) return;
+    await this.store.set(`choices:${prKey(at)}`, next.choices);
+    this.set(next);
+    this.host.post({ type: 'toast', text: was ? `The brief for ${this.ref(at)} was updated.` : `The brief for ${this.ref(at)} is ready.` });
   }
 
   private async setViewed(path: string, viewed: boolean): Promise<void> {
@@ -486,3 +566,13 @@ function message(err: unknown): string {
 }
 
 const newId = () => `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 7)}`;
+
+/** Choices that still fit the brief: picks for decisions and options it has, overrules for findings it has. */
+function prune(c: Choices, b: Brief): Choices {
+  const picks = Object.fromEntries(Object.entries(c.picks).filter(([id, option]) => { const d = b.decisions.find((x) => x.id === id); return !!d && (option === OTHER || d.options.some((o) => o.id === option)); }));
+  const notes = Object.fromEntries(Object.entries(c.notes).filter(([id]) => b.decisions.some((d) => d.id === id)));
+  return { picks, notes, overruled: c.overruled.filter((id) => b.handled.some((h) => h.id === id)) };
+}
+
+/** The agent has written the brief again since the request went out. */
+const answered = (sentAt: string | null, b: Brief | null) => !!sentAt && !!b && Date.parse(b.updatedAt) > Date.parse(sentAt);

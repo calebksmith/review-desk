@@ -26,6 +26,7 @@ export class SharedSource implements DataSource {
   invalidate(): void { this.cache = null; }
   budget(): Budget | null { return this.inner.budget?.() ?? null; }
   viewer(): Promise<string> { return this.inner.viewer(); }
+  getBrief(repo: string, number: number): Promise<unknown> { return this.inner.getBrief?.(repo, number) ?? Promise.resolve(null); }
   getPr(repo: string, number: number, sinceSha: string | null): Promise<PrDetail> { return this.inner.getPr(repo, number, sinceSha); }
   setViewed(pr: PrDetail, path: string, viewed: boolean): Promise<void> { return this.inner.setViewed(pr, path, viewed); }
   approve(pr: PrDetail): Promise<void> { return this.inner.approve(pr); }

@@ -10,7 +10,7 @@ function setup(label = '', onConfirm: (question: string, action: string) => void
   const prompts: string[] = [];
   let pick = 0;
   let switched = 0;
-  const host: Host = { post: (m) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async (q, a) => { onConfirm(q, a); return confirmed; }, askAgent: async (p) => { prompts.push(p); return 'clipboard'; }, choose: async (_t, options) => options[pick], switchRepository: () => { switched++; }, findingsFile: async () => null };
+  const host: Host = { post: (m) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async (q, a) => { onConfirm(q, a); return confirmed; }, askAgent: async (p) => { prompts.push(p); return 'clipboard'; }, choose: async (_t, options) => options[pick], switchRepository: () => { switched++; }, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
   const c = new Controller(new SampleSource(), { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host, label);
   const last = (): HostState => (sent.filter((m) => m.type === 'state').at(-1) as { state: HostState }).state;
   return { c, sent, store, last, prompts, refuse: () => { confirmed = false; }, choosePick: (i: number) => { pick = i; }, switched: () => switched };
@@ -306,7 +306,7 @@ describe('Controller', () => {
   it('on a team, approving says when another approval is still needed', async () => {
     const sent: { type: string; text?: string }[] = [];
     const store = new Map<string, unknown>();
-    const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null };
+    const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
     const c = new Controller(new SampleSource('team'), { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
     await c.handle({ type: 'openPr', key: 'acme/storefront#102' });
     await c.handle({ type: 'approve' });
@@ -316,7 +316,7 @@ describe('Controller', () => {
 
   it('tells PRs with the same number in different repos apart', async () => {
     const store = new Map<string, unknown>();
-    const host = { post: () => {}, openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null };
+    const host = { post: () => {}, openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
     const c = new Controller(new SampleSource('team'), { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
     await c.handle({ type: 'openPr', key: 'acme/storefront#102' });
     expect(c.snapshot.pr?.title).toBe('Add the login API');
@@ -329,7 +329,7 @@ describe('Controller', () => {
     const team = () => {
       const sent: { type: string; text?: string }[] = [];
       const store = new Map<string, unknown>();
-      const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null };
+      const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
       const c = new Controller(new SampleSource('team'), { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
       return { c, sent, store, toast: () => sent.filter((m) => m.type === 'toast').at(-1)?.text };
     };
@@ -414,7 +414,7 @@ describe('Controller', () => {
   it('loads an agent’s findings as drafts, once, and says how many', async () => {
     const sent: { type: string; text?: string }[] = [];
     const store = new Map<string, unknown>();
-    const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null };
+    const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
     const c = new Controller(new SampleSource('team'), { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
     await c.handle({ type: 'openPr', key: 'acme/storefront#102' });
     const findings = [{ path: 'src/server/routes/login.ts', line: 3, severity: 0, title: 'Session fixation', body: 'Rotate the id.' }];
@@ -430,7 +430,7 @@ describe('Controller', () => {
 
   it('says where an agent review’s findings will go', async () => {
     const sent: { type: string; text?: string }[] = [];
-    const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'claudeCode' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null };
+    const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'claudeCode' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
     const store = new Map<string, unknown>();
     const c = new Controller(new SampleSource('team'), { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
     await c.handle({ type: 'openPr', key: 'acme/storefront#102' });
@@ -442,7 +442,7 @@ describe('Controller', () => {
     const team = () => {
       const sent: { type: string; text?: string; state?: { loading: boolean } }[] = [];
       const store = new Map<string, unknown>();
-      const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null };
+      const host = { post: (m: never) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async () => 'clipboard' as const, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
       const source = new SampleSource('team');
       const c = new Controller(source, { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
       return { c, sent, source };
@@ -480,5 +480,94 @@ describe('Controller', () => {
       await c.autoRefresh('queue');
       expect(sent.at(-1)).toMatchObject({ type: 'toast', text: '1 more PR is your turn.' });
     });
+  });
+});
+
+describe('Controller: briefs', () => {
+  const key = 'calebksmith/portfolio#55';
+
+  it('loads the open PR’s brief with nothing chosen', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    expect(last().brief?.decisions.map((d) => d.id)).toEqual(['token-in-log', 'report-time-zone']);
+    expect(last().choices.picks).toEqual({});
+    expect(last().sentAt).toBeNull();
+  });
+
+  it('has no brief for a PR without one, and clears the last PR’s when another opens', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#57' });
+    expect(last().brief).toBeNull();
+    expect(last().choices.picks).toEqual({});
+  });
+
+  it('remembers a pick, and the same option again clears it', async () => {
+    const { c, last, store } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
+    expect(last().choices.picks).toEqual({ 'token-in-log': 'redact' });
+    expect(store.get(`choices:${key}`)).toMatchObject({ picks: { 'token-in-log': 'redact' } });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
+    expect(last().choices.picks).toEqual({});
+  });
+
+  it('keeps choices when you come back to the PR', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'leave' });
+    await c.handle({ type: 'overrule', id: 'no-company' });
+    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#52' });
+    await c.handle({ type: 'openPr', key });
+    expect(last().choices).toMatchObject({ picks: { 'token-in-log': 'leave' }, overruled: ['no-company'] });
+  });
+
+  it('overrules a handled finding, and takes it back', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'overrule', id: 'key-collision' });
+    expect(last().choices.overruled).toEqual(['key-collision']);
+    await c.handle({ type: 'overrule', id: 'key-collision' });
+    expect(last().choices.overruled).toEqual([]);
+  });
+
+  it('sends the request to the agent and marks it sent', async () => {
+    const { c, last, prompts, sent } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
+    await c.handle({ type: 'sendRequest' });
+    expect(prompts.at(-1)).toContain('Carry out my Review Desk request for calebksmith/portfolio#55');
+    expect(prompts.at(-1)).toContain('"choice":"redact"');
+    expect(last().sentAt).not.toBeNull();
+    expect(sent.some((m) => m.type === 'toast' && m.text.includes('your request'))).toBe(true);
+  });
+
+  it('asks the agent for a brief when a PR has none', async () => {
+    const { c, prompts } = setup();
+    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#57' });
+    await c.handle({ type: 'prepareBrief' });
+    expect(prompts.at(-1)).toContain('Prepare the Review Desk brief');
+  });
+
+  it('shows a brief the agent writes for the open PR, and counts a newer one as the answer to the request', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
+    await c.handle({ type: 'sendRequest' });
+    const at = { repo: 'calebksmith/portfolio', number: 55 };
+    await c.importBrief(at, { updatedAt: new Date(Date.now() + 60_000).toISOString(), headSha: '9d07f3e', decisions: [{ id: 'report-time-zone', kind: 'product', title: 'Time zone?', options: [{ id: 'yes', title: 'Yes' }, { id: 'ask', title: 'Ask' }] }], handled: [] });
+    expect(last().brief?.decisions.map((d) => d.id)).toEqual(['report-time-zone']);
+    expect(last().sentAt).toBeNull();
+    // The pick was for a decision the new brief no longer has.
+    expect(last().choices.picks).toEqual({});
+  });
+
+  it('ignores a brief for a PR that isn’t open, and one that can’t be read', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    const before = last().brief;
+    await c.importBrief({ repo: 'calebksmith/portfolio', number: 52 }, { decisions: [], handled: [{ title: 'x' }] });
+    await c.importBrief({ repo: 'calebksmith/portfolio', number: 55 }, 'half-written');
+    expect(last().brief).toEqual(before);
   });
 });

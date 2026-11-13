@@ -27,6 +27,8 @@ export interface DataSource {
   resolveThread(pr: PrDetail, threadId: string): Promise<void>;
   /** Posts one line comment or reply right away, outside a review. */
   commentNow(pr: PrDetail, draft: Draft): Promise<Sent>;
+  /** A brief that comes with the data (the samples'), as raw JSON; real briefs are files the host reads. */
+  getBrief?(repo: string, number: number): Promise<unknown>;
   /** GitHub's hourly allowance as of the last queue load; null when unknown (samples). */
   budget?(): Budget | null;
   /** Drops a cached queue so the next load fetches (after an action, or the Refresh button). */

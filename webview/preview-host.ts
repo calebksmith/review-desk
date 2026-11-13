@@ -20,6 +20,9 @@ const controller = new Controller(new SampleSource(team ? 'team' : 'solo'), { ge
   choose: async (title, options) => { console.log(title, options); return options[0]; },
   switchRepository: () => console.log('switchRepository'),
   findingsFile: async () => null,
+  readBrief: async () => null,
+  writeRequest: async (repo, number, request) => { console.log('writeRequest', repo, number, request); return null; },
+  briefFile: async () => null,
 }, '', [{ label: 'Ask Codex to review', comment: '@codex review', reviewer: 'chatgpt-codex-connector' }]);
 
 (window as unknown as { acquireVsCodeApi: () => unknown }).acquireVsCodeApi = () => ({

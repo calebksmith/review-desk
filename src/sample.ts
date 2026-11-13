@@ -3,6 +3,7 @@ import { ago, decide, file, pass, say, sized, type SamplePr } from './sample-kit
 import { countFindings } from './conversation';
 import { EVERYTHING } from './scope';
 import { parseDependsOn, parseLinear } from './signals';
+import { sampleBrief } from './sample-briefs';
 import { teamSeed } from './sample-team';
 import type { DataSource, Sent } from './source';
 
@@ -203,6 +204,8 @@ export class SampleSource implements DataSource {
   }
 
   async viewer(): Promise<string> { return this.me; }
+
+  async getBrief(repo: string, number: number): Promise<unknown> { return sampleBrief(repo, number); }
 
   async listPrs(): Promise<PrSummary[]> { return this.prs.map((p) => this.summarize(p)); }
 
