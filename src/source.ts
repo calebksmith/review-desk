@@ -15,8 +15,12 @@ export interface DataSource {
   merge(pr: PrDetail, method: MergeMethod): Promise<void>;
   /** Brings the base branch into the PR branch, like GitHub's Update branch button. */
   updateBranch(pr: PrDetail): Promise<void>;
+  /** Marks a draft ready for review. */
+  markReady(pr: PrDetail): Promise<void>;
   /** Posts a comment on the PR's conversation. */
   comment(pr: PrDetail, body: string): Promise<void>;
+  /** Rewrites a comment of the reviewer's own on the PR's conversation, found by its link. */
+  editComment(pr: PrDetail, url: string, body: string): Promise<void>;
   /**
    * Sends a review: the verdict, a summary, and the held-back comments. Replies and resolves go with it.
    * Throws only if nothing was sent; threads it then couldn't resolve are counted in the result. An error may

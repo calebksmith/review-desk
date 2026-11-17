@@ -89,6 +89,41 @@ describe('Controller', () => {
     expect(last().busy).toBe(null);
   });
 
+  it('takes your draft out of draft, and does nothing to a pull request that isn’t one', async () => {
+    const source = new SampleSource();
+    const draft = { ...(await source.getPr('calebksmith/portfolio', 57, null)), isDraft: true };
+    await source.markReady(draft);
+    expect((await source.getPr('calebksmith/portfolio', 57, null)).isDraft).toBe(false);
+    const { c, sent } = setup();
+    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#57' });
+    await c.handle({ type: 'markReady' });
+    expect(sent.some((m) => m.type === 'toast' && m.text.includes('ready for review'))).toBe(false);
+  });
+
+  it('shows how it works until a PR is opened, and never tells the panel "no intro, no PR" on the way', async () => {
+    const { c, sent, last, store } = setup();
+    await c.handle({ type: 'ready' });
+    expect(last().intro).toBe(true);
+    const before = sent.length;
+    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#55' });
+    // The panel opens the first PR by itself on such a state, which would race the PR being opened here.
+    const states = sent.slice(before).flatMap((m) => (m.type === 'state' ? [m.state] : []));
+    expect(states.some((st) => !st.intro && !st.pr && !st.loading)).toBe(false);
+    expect(last()).toMatchObject({ intro: false });
+    expect(last().pr?.number).toBe(55);
+    expect(store.get('global:introSeen')).toBe(true);
+    await c.handle({ type: 'showIntro' });
+    expect(last()).toMatchObject({ intro: true, pr: null });
+  });
+
+  it('goes from how it works straight to the first PR that needs you', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'ready' });
+    await c.handle({ type: 'introDone', open: true });
+    expect(last().intro).toBe(false);
+    expect(last().pr).not.toBe(null);
+  });
+
   it('shows an error instead of throwing', async () => {
     const { c, last } = setup();
     await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#999' });
@@ -420,7 +455,7 @@ describe('Controller', () => {
     const findings = [{ path: 'src/server/routes/login.ts', line: 3, severity: 0, title: 'Session fixation', body: 'Rotate the id.' }];
     await c.importFindings({ repo: 'acme/storefront', number: 102 }, findings);
     expect(c.snapshot.drafts).toMatchObject([{ from: 'agent', severity: 0, line: 3 }]);
-    expect(sent.at(-1)).toMatchObject({ text: 'Your agent found 1 issue in #102. They’re drafts in Files changed until you keep them.' });
+    expect(sent.at(-1)).toMatchObject({ text: 'Your agent found 1 issue in #102. They’re private until you choose which to post.' });
     await c.importFindings({ repo: 'acme/storefront', number: 102 }, findings);
     expect(c.snapshot.drafts).toHaveLength(1);
     // Findings for a PR that isn't open wait in its drafts.
@@ -546,7 +581,7 @@ describe('Controller: briefs', () => {
     const { c, prompts } = setup();
     await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#57' });
     await c.handle({ type: 'prepareBrief' });
-    expect(prompts.at(-1)).toContain('Prepare the Review Desk brief');
+    expect(prompts.at(-1)).toContain('Analyze this pull request for Review Desk');
   });
 
   it('shows a brief the agent writes for the open PR, and counts a newer one as the answer to the request', async () => {
@@ -569,5 +604,42 @@ describe('Controller: briefs', () => {
     await c.importBrief({ repo: 'calebksmith/portfolio', number: 52 }, { decisions: [], handled: [{ title: 'x' }] });
     await c.importBrief({ repo: 'calebksmith/portfolio', number: 55 }, 'half-written');
     expect(last().brief).toEqual(before);
+  });
+
+  it('tells the list what each brief is waiting for, and keeps it in step as you decide', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'ready' });
+    expect(last().outlook[key]).toMatchObject({ total: 2, needed: 2, next: 'The error handler still logs the access token' });
+    expect(last().outlook['calebksmith/portfolio#57']).toBeUndefined();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
+    expect(last().outlook[key]).toMatchObject({ needed: 1, next: 'Should the weekly report use Pacific time for every customer?' });
+  });
+
+  it('counts a PR as with the agent from sending until the brief is written again', async () => {
+    const { c, last } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'sendRequest' });
+    expect(last().working).toEqual([key]);
+    // Still with the agent after the list reloads, and when another PR is open.
+    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#57' });
+    await c.handle({ type: 'refresh' });
+    expect(last().working).toEqual([key]);
+    await c.importBrief({ repo: 'calebksmith/portfolio', number: 55 }, { updatedAt: new Date(Date.now() + 60_000).toISOString(), decisions: [], handled: [{ id: 'no-company', kind: 'fix', title: 'Opens with no company', status: 'applied' }] });
+    expect(last().working).toEqual([]);
+    expect(last().outlook[key]).toMatchObject({ total: 0, needed: 0 });
+    // The open PR's own brief is left alone.
+    expect(last().brief).toBeNull();
+  });
+
+  it('takes a decision to chat without changing it', async () => {
+    const { c, last, prompts } = setup();
+    await c.handle({ type: 'openPr', key });
+    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
+    await c.handle({ type: 'ask', decision: 'token-in-log' });
+    expect(prompts.at(-1)).toContain('The decision: The error handler still logs the access token');
+    expect(last().choices).toMatchObject({ picks: { 'token-in-log': 'redact' }, asked: ['token-in-log'] });
+    await c.handle({ type: 'ask', decision: 'token-in-log' });
+    expect(last().choices.asked).toEqual(['token-in-log']);
   });
 });

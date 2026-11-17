@@ -1,14 +1,15 @@
-import { OTHER, parseKey, prKey, type Brief, type Choices, type CommentAction, type DeskRequest, type Draft, type FromWebview, type HostState, type MergeMethod, type PrDetail, type PrSummary, type ReviewEvent, type ToWebview } from './protocol';
+import { DISMISS, OTHER, parseKey, prKey, type Brief, type BriefOutlook, type Choices, type CommentAction, type DeskRequest, type Draft, type FromWebview, type HostState, type MergeMethod, type PrDetail, type PrSummary, type ReviewEvent, type ReviewScope, type ToWebview } from './protocol';
 import { conflictPrompt, fixPrompt, threadPrompt, type AgentRoute } from './agent';
 import { parseFindings, reviewPrompt } from './agentReview';
-import { briefPrompt, buildRequest, canSend, EMPTY_CHOICES, parseBrief, requestPrompt } from './brief';
+import { askPrompt, briefPrompt, buildRequest, canSend, EMPTY_CHOICES, outlook, parseBrief, requestPrompt } from './brief';
 import { closeOptions, type CloseOption } from './dependabot';
 import { markNew } from './conversation';
 import { inDiff } from './patch';
 import { newlyYourTurn, waiting, whatArrived } from './refresh';
 import { DEFAULT_BLOCKER_LABELS } from './signals';
 import type { DataSource, Store } from './source';
-import { bulkMergeable, bulkSkipReason, isReReview, mergeBlocker, mergeWarning, openFindings, plural, priority, stillOpen } from './status';
+import { postedSummary, summaryText } from './summary';
+import { bulkMergeable, bulkSkipReason, isReReview, mergeBlocker, mergeWarning, openFindings, plural, priority, priorityOrder, stillOpen } from './status';
 
 export interface Host {
   post(msg: ToWebview): void;
@@ -39,6 +40,9 @@ export interface Host {
  * Owns the review state and answers the webview. It has no VS Code imports,
  * so the same code runs in the extension, in tests, and in the browser preview.
  */
+/** Kept for the whole editor, not per workspace (the extension's store sends "global:" keys there). */
+export const INTRO_SEEN = 'global:introSeen';
+
 export class Controller {
   private state: HostState;
 
@@ -58,10 +62,19 @@ export class Controller {
   private readonly closed = new Set<string>();
 
   constructor(private readonly source: DataSource, private readonly store: Store, private readonly host: Host, private readonly label = '', actions: CommentAction[] = [], blockerLabels: string[] = DEFAULT_BLOCKER_LABELS) {
-    this.state = { scope: source.scope, user: '', sample: source.sample, view: 'queue', queue: [], pr: null, loading: true, busy: null, bulk: null, notice: null, actions, blockerLabels, drafts: [], brief: null, choices: EMPTY_CHOICES, sentAt: null, updatedAt: null, error: null };
+    this.state = { intro: !store.get<boolean>(INTRO_SEEN), scope: source.scope, user: '', sample: source.sample, view: 'queue', queue: [], pr: null, loading: true, busy: null, bulk: null, notice: null, actions, blockerLabels, drafts: [], brief: null, choices: EMPTY_CHOICES, sentAt: null, working: [], outlook: {}, expected: [], updatedAt: null, error: null };
   }
 
   get snapshot(): HostState { return this.state; }
+
+  /** The how-it-works page has done its job once a PR is opened or it's dismissed; it isn't shown again unasked. */
+  private seenIntro(): void {
+    if (!this.state.intro) return;
+    void this.store.set(INTRO_SEEN, true);
+    // Not announced on its own: the panel opens the first PR whenever it's told there's no intro and no PR, which
+    // would race the PR being opened right now. The next state (that PR loading) carries it.
+    this.state = { ...this.state, intro: false };
+  }
 
   async handle(msg: FromWebview): Promise<void> {
     try {
@@ -69,12 +82,22 @@ export class Controller {
         case 'ready': this.push(); await this.loadQueue(); break;
         // The list and the open PR are both on screen, so Refresh reloads both.
         case 'refresh': { this.source.invalidate?.(); const open = this.state.view === 'pr' ? this.state.pr : null; await this.loadQueue(!!open); if (open) await this.loadPr(open); break; }
-        case 'openPr': { const at = parseKey(msg.key); if (at) await this.loadPr(at); break; }
-        case 'back': this.set({ view: 'queue', pr: null }); await this.loadQueue(); break;
+        case 'openPr': { const at = parseKey(msg.key); if (at) { this.seenIntro(); await this.loadPr(at); } break; }
+        case 'introDone': {
+          this.seenIntro();
+          const first = msg.open ? [...this.state.queue].filter((p) => p.state === 'open').sort(priorityOrder({ queue: this.state.queue, blockerLabels: this.state.blockerLabels }))[0] : undefined;
+          if (first) await this.loadPr(first); else this.push();
+          break;
+        }
+        case 'showIntro': this.set({ intro: true, view: 'queue', pr: null }); break;
+        // Back to the list of pull requests. What's already loaded shows at once while it's checked again.
+        case 'back': this.set({ view: 'queue', pr: null, intro: false }); await this.loadQueue(this.state.queue.length > 0); break;
         case 'setViewed': await this.setViewed(msg.path, msg.viewed); break;
         case 'approve': await this.approve(); break;
         case 'merge': await this.merge(msg.method); break;
         case 'updateBranch': await this.updateBranch(); break;
+        case 'markReady': await this.markReady(); break;
+        case 'approveMerge': await this.approveMerge(msg.method); break;
         case 'openFile': if (this.state.pr) this.host.openFile(this.state.pr.repo, msg.path, msg.line); break;
         // Web links only: a check's link is set by whatever reported it, and other schemes reach other extensions.
         case 'openExternal': if (/^https?:\/\//i.test(msg.url)) this.host.openExternal(msg.url); break;
@@ -92,14 +115,17 @@ export class Controller {
         case 'deleteDraft': await this.saveDrafts(this.state.drafts.filter((d) => d.id !== msg.id)); break;
         case 'commentNow': await this.commentNow(msg.draft); break;
         case 'resolveThread': await this.resolveThread(msg.id); break;
-        case 'reviewWithAgent': await this.reviewWithAgent(); break;
+        case 'reviewWithAgent': await this.reviewWithAgent(msg.scope ?? 'all'); break;
+        case 'expectCheck': await this.expectCheck(msg.name); break;
+        case 'postSummary': await this.postSummary(); break;
         case 'dismissNotice': this.set({ notice: null }); break;
         // The same option again clears the pick, so a decision can go back to undecided.
         case 'pick': await this.choose((c) => { const { [msg.decision]: was, ...rest } = c.picks; return { ...c, picks: was === msg.option ? rest : { ...rest, [msg.decision]: msg.option } }; }); break;
         case 'note': await this.choose((c) => ({ ...c, notes: { ...c.notes, [msg.decision]: msg.text } })); break;
         case 'overrule': await this.choose((c) => ({ ...c, overruled: c.overruled.includes(msg.id) ? c.overruled.filter((x) => x !== msg.id) : [...c.overruled, msg.id] })); break;
         case 'sendRequest': await this.sendRequest(); break;
-        case 'prepareBrief': await this.prepareBrief(); break;
+        case 'ask': await this.ask(msg.decision); break;
+        case 'prepareBrief': await this.prepareBrief(msg.skip ?? []); break;
       }
     } catch (err) {
       this.set({ loading: false, busy: null, error: message(err) });
@@ -118,7 +144,23 @@ export class Controller {
     const [user, prs] = await Promise.all([this.source.viewer(), this.source.listPrs()]);
     const queue = (this.label ? prs.filter((p) => p.labels.includes(this.label)) : prs).filter((p) => !this.closed.has(prKey(p)));
     this.queueAt = Date.now();
-    this.set({ user, queue, loading: false, ...(this.state.view === 'queue' ? { updatedAt: new Date(this.queueAt).toISOString() } : {}) });
+    this.set({ user, queue, loading: false, ...(await this.survey(queue)), ...(this.state.view === 'queue' ? { updatedAt: new Date(this.queueAt).toISOString() } : {}) });
+  }
+
+  /**
+   * What the list needs from each open PR's brief: how many decisions are left, and whether its request is with
+   * the agent. Reading a brief is a file read (or nothing, for a repo that isn't open here), so it costs no GitHub calls.
+   */
+  private async survey(queue: PrSummary[]): Promise<Pick<HostState, 'outlook' | 'working'>> {
+    const open = queue.filter((p) => p.state === 'open');
+    const briefs = await Promise.all(open.map(async (p) => ({ p, s: this.briefState(p, await this.readBrief(p)) })));
+    const seen: Record<string, BriefOutlook> = {};
+    const working: string[] = [];
+    for (const { p, s } of briefs) {
+      if (s.brief) seen[prKey(p)] = outlook(s.brief, s.choices);
+      if (s.sentAt) working.push(prKey(p));
+    }
+    return { outlook: seen, working };
   }
 
   /**
@@ -152,7 +194,7 @@ export class Controller {
   }
 
   private async loadPr(at: { repo: string; number: number }, quiet = false): Promise<void> {
-    if (!quiet) this.set({ view: 'pr', loading: true, error: null, notice: null, pr: this.state.pr && prKey(this.state.pr) === prKey(at) ? this.state.pr : null, ...(this.state.pr && prKey(this.state.pr) === prKey(at) ? {} : { brief: null, choices: EMPTY_CHOICES, sentAt: null }) });
+    if (!quiet) this.set({ view: 'pr', loading: true, error: null, notice: null, pr: this.state.pr && prKey(this.state.pr) === prKey(at) ? this.state.pr : null, ...(this.state.pr && prKey(this.state.pr) === prKey(at) ? {} : { brief: null, choices: EMPTY_CHOICES, sentAt: null, expected: [] }) });
     const load = ++this.loads;
     // Keyed by repo and number, so "new since you looked" survives switching between repos and the combined view.
     const key = `lastSeen:${prKey(at)}`;
@@ -178,8 +220,9 @@ export class Controller {
       this.opened = since;
     }
     const seenAt = since.seenAt;
+    const shown = this.briefState(at, rawBrief);
     this.prAt = Date.now();
-    this.set({ pr: { ...pr, conversation: markNew(pr.conversation, seenAt, me), seenBefore: seenAt !== null }, drafts: this.store.get<Draft[]>(`drafts:${prKey(at)}`) ?? [], ...this.briefState(at, rawBrief), loading: false, updatedAt: new Date(this.prAt).toISOString() });
+    this.set({ pr: { ...pr, conversation: markNew(pr.conversation, seenAt, me), seenBefore: seenAt !== null }, drafts: this.store.get<Draft[]>(`drafts:${prKey(at)}`) ?? [], expected: this.store.get<string[]>(`expected:${prKey(at)}`) ?? [], ...shown, ...this.listed(prKey(at), shown), loading: false, updatedAt: new Date(this.prAt).toISOString() });
   }
 
   /** The samples carry their own briefs; a real one is a file in the PR's repo, which the host reads. */
@@ -200,12 +243,33 @@ export class Controller {
     return { brief, choices: brief ? prune(saved, brief) : EMPTY_CHOICES, sentAt: answered(sent, brief) ? null : sent };
   }
 
+  /** The list's line for one PR, kept in step with its brief and choices. */
+  private listed(key: string, s: Pick<HostState, 'brief' | 'choices' | 'sentAt'>): Pick<HostState, 'outlook' | 'working'> {
+    const { [key]: _was, ...rest } = this.state.outlook;
+    const others = this.state.working.filter((k) => k !== key);
+    return { outlook: s.brief ? { ...rest, [key]: outlook(s.brief, s.choices) } : rest, working: s.sentAt ? [...others, key] : others };
+  }
+
   private async choose(change: (c: Choices) => Choices): Promise<void> {
     const pr = this.state.pr;
     if (!pr || !this.state.brief) return;
     const choices = change(this.state.choices);
     await this.store.set(`choices:${prKey(pr)}`, choices);
-    this.set({ choices });
+    this.set({ choices, ...this.listed(prKey(pr), { brief: this.state.brief, choices, sentAt: this.state.sentAt }) });
+  }
+
+  /**
+   * Takes a decision to chat. It opens with the decision and where the record is, for the developer to add their
+   * question. The decision itself doesn't change: it stays open, or keeps its pick, and can still be made here.
+   */
+  private async ask(id: string): Promise<void> {
+    const pr = this.state.pr;
+    const d = this.state.brief?.decisions.find((x) => x.id === id);
+    if (!pr || !d) return;
+    const file = this.source.sample ? null : await this.host.briefFile(pr.repo, pr.number);
+    const via = await this.host.askAgent(askPrompt(pr, d, file));
+    await this.choose((c) => (c.asked.includes(id) ? c : { ...c, asked: [...c.asked, id] }));
+    this.host.post({ type: 'toast', text: via === 'clipboard' ? 'Copied the decision as a prompt. Paste it into your agent and add your question.' : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} with the decision. Add your question, then send it.` });
   }
 
   /**
@@ -221,31 +285,72 @@ export class Controller {
     const files = this.source.sample ? null : await this.host.writeRequest(pr.repo, pr.number, request);
     const via = await this.host.askAgent(requestPrompt(pr, request, files));
     await this.store.set(`sent:${prKey(pr)}`, request.sentAt);
-    this.set({ sentAt: request.sentAt });
+    this.set({ sentAt: request.sentAt, ...this.listed(prKey(pr), { brief, choices: this.state.choices, sentAt: request.sentAt }) });
     this.host.post({ type: 'toast', text: via === 'clipboard' ? `Copied your request for ${this.ref(pr)} as a prompt. Paste it into your agent.` : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} with your request for ${this.ref(pr)}. Read it, then send it.` });
   }
 
   /** Asks the agent to write (or rewrite) the open PR's brief. */
-  private async prepareBrief(): Promise<void> {
+  private async prepareBrief(skip: string[]): Promise<void> {
     const pr = this.state.pr;
     if (!pr) return;
     const file = this.source.sample ? null : await this.host.briefFile(pr.repo, pr.number);
-    const via = await this.host.askAgent(briefPrompt(pr, file));
-    const where = via === 'clipboard' ? 'Copied the brief request for' : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} to prepare the brief for`;
-    this.host.post({ type: 'toast', text: file ? `${where} ${this.ref(pr)}. It shows up here when it’s written.` : `${where} ${this.ref(pr)}. Open ${pr.repo} in VS Code to have the brief show up here.` });
+    const via = await this.host.askAgent(briefPrompt(pr, file, { skip, expected: this.state.expected }));
+    const where = via === 'clipboard' ? 'Copied the analysis request for' : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} to analyze`;
+    this.host.post({ type: 'toast', text: file ? `${where} ${this.ref(pr)}. The results show up here when Claude finishes.` : `${where} ${this.ref(pr)}. Open ${pr.repo} in VS Code to have the results show up here.` });
   }
 
-  /** A brief file appeared or changed: if its PR is the open one, show it. A brief newer than the last request answers it. */
+  /**
+   * A brief file appeared or changed. A brief newer than the PR's last request answers it, so the PR stops showing
+   * as with the agent; if the PR is the open one, the new brief is shown.
+   */
   async importBrief(at: { repo: string; number: number }, raw: unknown): Promise<void> {
-    const pr = this.state.pr;
-    if (!pr || prKey(pr) !== prKey(at)) return;
+    const key = prKey(at);
+    const was = this.state.outlook[key];
+    const waited = this.state.working.includes(key);
     const next = this.briefState(at, raw);
     if (!next.brief) return; // half-written or not a brief: keep what's on screen
-    const was = this.state.brief;
-    if (was && was.updatedAt === next.brief.updatedAt) return;
-    await this.store.set(`choices:${prKey(at)}`, next.choices);
-    this.set(next);
-    this.host.post({ type: 'toast', text: was ? `The brief for ${this.ref(at)} was updated.` : `The brief for ${this.ref(at)} is ready.` });
+    const open = this.state.pr && prKey(this.state.pr) === key ? this.state.brief : undefined;
+    if (open && open.updatedAt === next.brief.updatedAt) return;
+    await this.store.set(`choices:${key}`, next.choices);
+    if (!next.sentAt) await this.store.set(`sent:${key}`, undefined);
+    this.set({ ...(open !== undefined ? next : {}), ...this.listed(key, next) });
+    if (open !== undefined || waited) this.host.post({ type: 'toast', text: was || open ? `The brief for ${this.ref(at)} was updated.` : `The brief for ${this.ref(at)} is ready.` });
+  }
+
+  /**
+   * A failing check the developer says is expected (a known-red suite, a test that can't pass yet). It stops
+   * counting as open here and is left out of the analysis. Nothing is sent to GitHub; pressing again takes it back.
+   */
+  private async expectCheck(name: string): Promise<void> {
+    const pr = this.state.pr;
+    if (!pr) return;
+    const expected = this.state.expected.includes(name) ? this.state.expected.filter((n) => n !== name) : [...this.state.expected, name];
+    await this.store.set(`expected:${prKey(pr)}`, expected);
+    this.set({ expected });
+  }
+
+  /**
+   * Posts what has been settled as one comment on the PR, or rewrites the one already there. It only runs from
+   * its button, and the panel shows the words first: this is the developer's comment, under their name.
+   */
+  private async postSummary(): Promise<void> {
+    const pr = this.state.pr;
+    const brief = this.state.brief;
+    if (!pr || !brief || this.state.busy) return;
+    const text = summaryText(brief, this.state.choices, this.state.expected);
+    if (!text) { this.host.post({ type: 'toast', text: 'Nothing is settled yet, so there is no summary to post.' }); return; }
+    const was = postedSummary(pr, this.state.user);
+    this.set({ busy: 'comment' });
+    try {
+      if (was) await this.source.editComment(pr, was.url, text); else await this.source.comment(pr, text);
+      this.source.invalidate?.();
+    } catch (err) {
+      throw failedSend(err);
+    } finally {
+      this.set({ busy: null });
+    }
+    this.host.post({ type: 'toast', text: was ? `Updated the summary on ${this.ref(pr)}.` : `Posted the summary on ${this.ref(pr)}.` });
+    await this.loadPr(pr);
   }
 
   private async setViewed(path: string, viewed: boolean): Promise<void> {
@@ -420,14 +525,14 @@ export class Controller {
    * Your own agent reviews the PR adversarially. Its findings come back through a file Review Desk watches
    * (when the repo is open here) and land as drafts marked "from your agent".
    */
-  private async reviewWithAgent(): Promise<void> {
+  private async reviewWithAgent(scope: ReviewScope): Promise<void> {
     const pr = this.state.pr;
     if (!pr) return;
-    const file = await this.host.findingsFile(pr.repo, pr.number);
-    const via = await this.host.askAgent(reviewPrompt(pr, file));
+    const file = this.source.sample ? null : await this.host.findingsFile(pr.repo, pr.number);
+    const via = await this.host.askAgent(reviewPrompt(pr, file, scope));
     const where = via === 'clipboard' ? 'Copied an adversarial review of' : `Opened ${via === 'claudeCode' ? 'Claude Code' : 'chat'} with an adversarial review of`;
     this.host.post({ type: 'toast', text: file
-      ? `${where} ${this.ref(pr)}. Its findings will show up here as drafts.`
+      ? `${where} ${this.ref(pr)}. Its findings show up here, private until you post them.`
       : `${where} ${this.ref(pr)}. Open ${pr.repo} in VS Code to have its findings show up here; until then it replies with them.` });
   }
 
@@ -443,7 +548,7 @@ export class Controller {
     const drafts = [...before, ...fresh];
     await this.store.set(`drafts:${key}`, drafts);
     if (open) this.set({ drafts });
-    this.host.post({ type: 'toast', text: fresh.length ? `Your agent found ${plural(fresh.length, 'issue')} in ${this.ref(at)}. They’re drafts in Files changed until you keep them.` : `Your agent found nothing new in ${this.ref(at)}.` });
+    this.host.post({ type: 'toast', text: fresh.length ? `Your agent found ${plural(fresh.length, 'issue')} in ${this.ref(at)}. They’re private until you choose which to post.` : `Your agent found nothing new in ${this.ref(at)}.` });
   }
 
   /** Held-back comments live per PR in the workspace, so they survive switching PRs and reloads until sent. */
@@ -496,8 +601,8 @@ export class Controller {
     } finally {
       this.set({ busy: null });
     }
-    const action = this.state.actions.find((a) => a.comment.trim() === text);
-    this.host.post({ type: 'toast', text: action ? `Posted “${text}”. Replies show up in Conversation when you refresh.` : 'Comment posted' });
+    const ask = /^@\S+\s+review\b/i.test(text);
+    this.host.post({ type: 'toast', text: ask ? `Asked for a review on ${this.ref(pr)}. The findings show up here when it’s done.` : 'Comment posted' });
     await this.loadPr(pr);
   }
 
@@ -527,6 +632,26 @@ export class Controller {
     }
     this.host.post({ type: 'toast', text: `Brought ${pr.baseRef} into ${this.ref(pr)}. Checks run again.` });
     await this.loadPr(pr);
+  }
+
+  private async markReady(): Promise<void> {
+    const pr = this.state.pr;
+    if (!pr || this.state.busy || !pr.isDraft) return;
+    this.set({ busy: 'update' });
+    try {
+      await this.source.markReady(pr);
+      this.source.invalidate?.();
+    } finally {
+      this.set({ busy: null });
+    }
+    this.host.post({ type: 'toast', text: `${this.ref(pr)} is ready for review.` });
+    await this.loadPr(pr);
+  }
+
+  /** Approves, then merges only if the approval went through and nothing else blocks it (merge says why if something does). */
+  private async approveMerge(method: MergeMethod): Promise<void> {
+    await this.approve();
+    if (this.state.pr?.myReview === 'approved') await this.merge(method);
   }
 
   /** "#102", or "storefront#102" when the queue spans repos and a number alone is ambiguous. */
@@ -569,9 +694,10 @@ const newId = () => `d${Date.now().toString(36)}${Math.random().toString(36).sli
 
 /** Choices that still fit the brief: picks for decisions and options it has, overrules for findings it has. */
 function prune(c: Choices, b: Brief): Choices {
-  const picks = Object.fromEntries(Object.entries(c.picks).filter(([id, option]) => { const d = b.decisions.find((x) => x.id === id); return !!d && (option === OTHER || d.options.some((o) => o.id === option)); }));
+  const picks = Object.fromEntries(Object.entries(c.picks).filter(([id, option]) => { const d = b.decisions.find((x) => x.id === id); return !!d && (option === OTHER || option === DISMISS || d.options.some((o) => o.id === option)); }));
   const notes = Object.fromEntries(Object.entries(c.notes).filter(([id]) => b.decisions.some((d) => d.id === id)));
-  return { picks, notes, overruled: c.overruled.filter((id) => b.handled.some((h) => h.id === id)) };
+  // Choices saved before a field existed read back without it.
+  return { picks, notes, overruled: (c.overruled ?? []).filter((id) => b.handled.some((h) => h.id === id)), asked: (c.asked ?? []).filter((id) => b.decisions.some((d) => d.id === id)) };
 }
 
 /** The agent has written the brief again since the request went out. */

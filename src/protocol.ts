@@ -15,6 +15,8 @@ export interface PrSummary {
   deletions: number;
   updatedAt: string;
   headSha: string;
+  /** When the newest commit was made. Missing on sample data and older loads. */
+  headAt?: string | null;
   isDraft: boolean;
   state: 'open' | 'merged';
   labels: string[];
@@ -190,11 +192,19 @@ export type DecisionKind = 'defect' | 'dispute' | 'product' | 'design' | 'confli
 /** One sentence of evidence and who it comes from ("Codex", "Claude", "The fix"). */
 export interface BriefLine { who: string; text: string }
 
+/** A change to one file, as a unified diff's hunks ("@@ -1,3 +1,4 @@" and the lines under it). */
+export interface BriefChange { path: string; patch: string }
+
+/** Whether the agent has acted on a handled finding: nothing yet, changed locally (not pushed), or pushed or posted. */
+export type HandledStatus = 'ready' | 'applied' | 'done';
+
 export interface BriefOption {
   id: string;
   title: string;
   /** What choosing it does, in one line. */
   detail: string;
+  /** The code change this option makes, when the agent has it ready, so it can be read before it's chosen. */
+  changes?: BriefChange[];
   /** The agents' pick. Left out where they can't judge (product and design questions). */
   recommended?: boolean;
 }
@@ -213,6 +223,8 @@ export interface BriefDecision {
   evidence: BriefLine[];
   /** Where in the code, as path:line. */
   ref: string | null;
+  /** Who raised it again after it was settled; the item keeps its earlier outcome. */
+  again?: string;
 }
 
 /** A finding the agents settled: a fix that's ready, or one ruled out with a drafted reply. The developer can overrule it. */
@@ -223,6 +235,13 @@ export interface BriefHandled {
   /** "Fix ready · 4 lines", "Ruled out · reply drafted". */
   outcome: string;
   evidence: BriefLine[];
+  status: HandledStatus;
+  /** The fix itself, so it can be read before it's approved. */
+  changes?: BriefChange[];
+  /** The exact words that will be posted on the finding's thread, under the developer's name. */
+  reply?: string;
+  /** Who raised it again after it was settled; the item keeps its earlier outcome. */
+  again?: string;
 }
 
 /** The record an agent writes for one PR. Review Desk reads it and never edits it. */
@@ -240,6 +259,18 @@ export interface Brief {
 
 /** Picking "Something else" on a decision: the developer's own instruction goes with it. */
 export const OTHER = 'other';
+/** Picking "Not a problem" on a decision: the developer judges the finding not valid, whatever the agents said. */
+export const DISMISS = 'dismiss';
+
+/** Hidden first line of the summary Review Desk keeps on a PR, so it can find its own comment and update it. */
+export const SUMMARY_MARK = '<!-- review-desk:summary -->';
+
+/**
+ * What a review looks at. The whole pull request is always read; a narrower scope only says what to report on.
+ * 'all' everything; 'since' what changed after the last review; 'around' the change and the code that calls it;
+ * the rest are a single concern.
+ */
+export type ReviewScope = 'all' | 'since' | 'around' | 'security' | 'tests' | 'ticket';
 
 /** What the developer has chosen on a brief and not sent yet. Kept per PR until the request goes out. */
 export interface Choices {
@@ -249,7 +280,12 @@ export interface Choices {
   notes: Record<string, string>;
   /** Handled findings the developer overruled: a fix to skip, or a ruled-out finding to reopen. */
   overruled: string[];
+  /** Decisions the developer has taken to chat. Asking changes nothing else: the decision stays open, or keeps its pick. */
+  asked: string[];
 }
+
+/** What the list says about a PR that has a brief: how many decisions are left, and the next one. */
+export interface BriefOutlook { total: number; needed: number; next: string | null }
 
 /** What Review Desk writes for the agent when the developer sends their request. The agent reads it and never edits it. */
 export interface DeskRequest {
@@ -260,6 +296,8 @@ export interface DeskRequest {
   decisions: { id: string; title: string; choice: string; instruction?: string }[];
   /** Ids of ready fixes to apply and drafted replies to post. */
   apply: string[];
+  /** Ids of changes already made locally that the developer has now read and wants pushed. */
+  push: string[];
   /** Ids of ready fixes to leave alone. */
   skip: string[];
   /** Ids of ruled-out findings the developer wants fixed after all. */
@@ -299,6 +337,14 @@ export interface HostState {
   choices: Choices;
   /** When the open PR's request was last sent to the agent; null once the brief has been updated since. */
   sentAt: string | null;
+  /** PRs (by key) whose request is with the agent: they wait on it, not on the developer. */
+  working: string[];
+  /** What the list shows for each PR that has a brief, by key. */
+  outlook: Record<string, BriefOutlook>;
+  /** Failing checks on the open PR that the developer has said are expected, by name. */
+  expected: string[];
+  /** Show how Review Desk works in place of a PR: on first use, and when asked from the sidebar. */
+  intro: boolean;
   /** When what's on screen (the queue, or the open PR) last loaded from GitHub. */
   updatedAt: string | null;
   error: string | null;
@@ -319,6 +365,10 @@ export type FromWebview =
   | { type: 'approve' }
   | { type: 'merge'; method: MergeMethod }
   | { type: 'updateBranch' }
+  /** Take your own draft out of draft, so reviewers are asked. */
+  | { type: 'markReady' }
+  /** Approve, then merge if nothing else stands in the way: the one step for a clean Dependabot update. */
+  | { type: 'approveMerge'; method: MergeMethod }
   | { type: 'openFile'; path: string; line: number | null }
   | { type: 'openExternal'; url: string }
   | { type: 'mergeDependabot' }
@@ -335,7 +385,12 @@ export type FromWebview =
   | { type: 'deleteDraft'; id: string }
   | { type: 'commentNow'; draft: Omit<Draft, 'id' | 'from'> }
   | { type: 'resolveThread'; id: string }
-  | { type: 'reviewWithAgent' }
+  /** Your own agent reviews the PR; its findings come back as private drafts. */
+  | { type: 'reviewWithAgent'; scope?: ReviewScope }
+  /** Say a failing check is expected (or take that back): it stops counting as open and is left out of the analysis. */
+  | { type: 'expectCheck'; name: string }
+  /** Post, or update, the summary of what was settled as one comment on the PR. */
+  | { type: 'postSummary' }
   | { type: 'dismissNotice' }
   /** Choose an option on a decision (OTHER for the developer's own instruction); the same option again clears it. */
   | { type: 'pick'; decision: string; option: string }
@@ -343,4 +398,10 @@ export type FromWebview =
   /** Overrule a handled finding (skip a fix, reopen a ruled-out finding), or take that back. */
   | { type: 'overrule'; id: string }
   | { type: 'sendRequest' }
-  | { type: 'prepareBrief' };
+  /** Take a decision to the PR's chat. The decision itself is left as it is. */
+  | { type: 'ask'; decision: string }
+  /** Have the agent analyze the PR. `skip` names the open items (by plan key) to leave out. */
+  | { type: 'prepareBrief'; skip?: string[] }
+  /** Leave the how-it-works page; `open` goes straight to the first PR that needs you. */
+  | { type: 'introDone'; open: boolean }
+  | { type: 'showIntro' };

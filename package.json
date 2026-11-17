@@ -21,7 +21,9 @@
       { "command": "reviewDesk.connect", "title": "Sign in with GitHub", "category": "Review Desk" },
       { "command": "reviewDesk.refresh", "title": "Refresh", "category": "Review Desk", "icon": "$(refresh)" },
       { "command": "reviewDesk.openPr", "title": "Open pull request", "category": "Review Desk" },
-      { "command": "reviewDesk.openOnGitHub", "title": "Open on GitHub", "category": "Review Desk", "icon": "$(link-external)" }
+      { "command": "reviewDesk.openOnGitHub", "title": "Open on GitHub", "category": "Review Desk", "icon": "$(link-external)" },
+      { "command": "reviewDesk.groupBy", "title": "Group pull requests by…", "category": "Review Desk", "icon": "$(list-tree)" },
+      { "command": "reviewDesk.howItWorks", "title": "How Review Desk works", "category": "Review Desk", "icon": "$(question)" }
     ],
     "viewsContainers": {
       "activitybar": [{ "id": "reviewDesk", "title": "Review Desk", "icon": "media/review-desk.svg" }]
@@ -40,8 +42,10 @@
       "view/title": [
         { "command": "reviewDesk.open", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "navigation@1" },
         { "command": "reviewDesk.refresh", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "navigation@2" },
-        { "command": "reviewDesk.switchRepository", "when": "view == reviewDesk.queue", "group": "navigation@3" },
-        { "command": "reviewDesk.signOut", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "1_repo@2" }
+        { "command": "reviewDesk.groupBy", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "navigation@3" },
+        { "command": "reviewDesk.switchRepository", "when": "view == reviewDesk.queue", "group": "navigation@4" },
+        { "command": "reviewDesk.signOut", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "1_repo@2" },
+        { "command": "reviewDesk.howItWorks", "when": "view == reviewDesk.queue", "group": "2_help@1" }
       ],
       "view/item/context": [
         { "command": "reviewDesk.openOnGitHub", "when": "view == reviewDesk.queue && viewItem == pr", "group": "inline" },

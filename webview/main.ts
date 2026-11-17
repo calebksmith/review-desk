@@ -1,27 +1,40 @@
-import { canSend, chosen, decided, isStale, requestItems, tally, type RequestItem } from '../src/brief';
-import { OTHER, prKey } from '../src/protocol';
-import type { Brief, BriefDecision, BriefHandled, BriefLine, Choices, DecisionKind, FromWebview, HostState, MergeMethod, PrDetail, PrSummary, ToWebview } from '../src/protocol';
-import { mergeBlocker, mergeReadiness, plural, priority, priorityOrder, prStatus, type Tone } from '../src/status';
+import { analysisPlan, canSend, chosen, decided, generalComments, isStale, requestItems, tally, type PlanItem, type RequestItem } from '../src/brief';
+import { AGENT_ROUNDS, CODEX_ASK, codexAsk, codexRound, isCodex, SCOPES } from '../src/rounds';
+import { parsePatch } from '../src/patch';
+import { DISMISS, OTHER, prKey } from '../src/protocol';
+import type { Brief, BriefChange, BriefDecision, BriefHandled, BriefLine, Choices, DecisionKind, FromWebview, HostState, MergeMethod, PrDetail, PrSummary, ReviewScope, ToWebview } from '../src/protocol';
+import { prRow, queueGroups } from '../src/sidebar';
+import { bulkMergeable, isDependabot, mergeBlocker, mergeReadiness, mergeStanding, plural, priority, priorityOrder, prStatus, type Tone } from '../src/status';
+import { summaryState } from '../src/summary';
 
 // The webview only renders. Everything it knows comes from the host's state messages; what it remembers on
 // its own is view state (how the list is grouped, which row is open) and text still being typed.
 //
-// One screen: the pull request list on the left, the selected PR's brief beside it, and the request in a bar
-// along the bottom.
+// Two pages in one panel. Home lists every pull request by what it needs. A pull request's page shows what is
+// still open on it (before it's analyzed) or the decisions (after), with the finishing step in a bar along the bottom.
 
 interface VsCodeApi { postMessage(msg: FromWebview): void; getState(): unknown; setState(s: unknown): void }
 declare function acquireVsCodeApi(): VsCodeApi;
 const vscode = acquireVsCodeApi();
 
-type Group = 'priority' | 'repo' | 'milestone';
 interface View {
-  group: Group;
-  /** Sections of the list the reader folded, by key. */
-  closed: string[];
-  /** The one open row of each PR's Decisions list, by PR key; '' when all are folded. Unset means the default. */
+  /** The one open row of each PR's page, by PR key; '' when all are folded. Unset means the default. */
   open: Record<string, string>;
+  /** Open items left out of the analysis (plan keys), by PR key. */
+  skip: Record<string, string[]>;
+  /** What the next review is asked to look at, per reviewer. */
+  scope: { codex?: ReviewScope; claude?: ReviewScope };
+  /** The summary's words are showing. */
+  summary: boolean;
+  /** Home: which pull requests show, in what order, and which groups were folded or unfolded by hand. */
+  filter: 'all' | 'mine' | 'review';
+  repo: string;
+  sort: 'next' | 'updated' | 'oldest';
+  groups: Record<string, boolean>;
   /** Decisions whose evidence is showing. */
   evidence: string[];
+  /** Options whose code change is showing, as "decision|option". */
+  changes: string[];
   /** The request bar's item list is showing. */
   bar: boolean;
   method: MergeMethod | null;
@@ -29,10 +42,13 @@ interface View {
 
 let host: HostState | null = null;
 const saved = vscode.getState() as Partial<View> | undefined;
-let view: View = { group: 'priority', closed: ['merged'], open: {}, evidence: [], bar: false, method: null, ...(saved && typeof saved === 'object' && 'group' in saved ? saved : {}) };
+let view: View = { open: {}, skip: {}, scope: {}, summary: false, filter: 'all', repo: '', sort: 'next', groups: {}, evidence: [], changes: [], bar: false, method: null, ...(saved && typeof saved === 'object' && 'open' in saved ? saved : {}) };
 /** Instructions being typed, by "PR key|decision id": shown at once, sent to the host a moment later. */
 const typing = new Map<string, string>();
 let copied = false;
+/** The reviewer's "request changes" summary while it's being written. */
+let rcOpen = false;
+let rcText = '';
 const send = (msg: FromWebview) => vscode.postMessage(msg);
 const app = document.getElementById('app')!;
 
@@ -56,6 +72,7 @@ const GH = {
 };
 const I = {
   chev: ico('m9 18 6-6-6-6', 'chev'),
+  back: ico('m15 18-6-6 6-6'),
   down: ico('m6 9 6 6 6-6'),
   check: ico('M20 6 9 17l-5-5', 'thick'),
   x: ico('M18 6 6 18M6 6l12 12'),
@@ -68,6 +85,7 @@ const I = {
   fix: ico('M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z'),
   reply: ico('M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z'),
   ask: ico('M12 22a10 10 0 1 0 0-20 10 10 0 0 0 0 20zM9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01'),
+  push: ico('M12 19V5M5 12l7-7 7 7'),
 };
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 
@@ -79,72 +97,19 @@ function ago(iso: string): string {
   return h < 24 ? `${plural(h, 'hour')} ago` : `${plural(Math.round(h / 24), 'day')} ago`;
 }
 
-const short = (repo: string) => repo.split('/')[1] ?? repo;
-const needsYou = (p: PrSummary) => priority(p).section === 'you';
+/** The pull request to start with: the first one home lists. */
+const firstPr = (h: HostState) => h.queue.filter((p) => p.state === 'open').sort(priorityOrder({ queue: h.queue, blockerLabels: h.blockerLabels }))[0];
 
-/* ---------- The list ---------- */
+/* ---------- How it works: shown on first use, and from the sidebar's menu ---------- */
 
-interface Section { key: string; name: string; mono: boolean; prs: PrSummary[]; showNeed: boolean }
-
-function sections(h: HostState): Section[] {
-  const order = priorityOrder({ queue: h.queue, blockerLabels: h.blockerLabels });
-  const sorted = (prs: PrSummary[]) => [...prs].sort(order);
-  const open = h.queue.filter((p) => p.state === 'open');
-  const merged = h.queue.filter((p) => p.state === 'merged');
-  const tail = merged.length ? [{ key: 'merged', name: 'Merged', mono: false, prs: sorted(merged), showNeed: false }] : [];
-  if (view.group === 'repo') {
-    const repos = [...new Set(open.map((p) => p.repo))].sort((a, b) => a.localeCompare(b));
-    return [...repos.map((r) => ({ key: `repo:${r}`, name: short(r), mono: true, prs: sorted(open.filter((p) => p.repo === r)), showNeed: true })), ...tail];
-  }
-  if (view.group === 'milestone') {
-    const titles = [...new Set(open.flatMap((p) => (p.milestone ? [p.milestone.title] : [])))];
-    const none = open.filter((p) => !p.milestone);
-    return [
-      ...titles.map((m) => ({ key: `ms:${m}`, name: m, mono: false, prs: sorted(open.filter((p) => p.milestone?.title === m)), showNeed: true })),
-      ...(none.length ? [{ key: 'ms:', name: 'No milestone', mono: false, prs: sorted(none), showNeed: true }] : []),
-      ...tail,
-    ];
-  }
-  return [
-    { key: 'need', name: 'Needs you', mono: false, prs: sorted(open.filter(needsYou)), showNeed: false },
-    { key: 'quiet', name: 'No action needed', mono: false, prs: sorted(open.filter((p) => !needsYou(p))), showNeed: false },
-    ...tail,
-  ];
-}
-
-const MARK: Record<Tone, { d: string; cls: string } | null> = {
-  bad: { d: GH.alert, cls: 'bad' }, warn: { d: GH.dot, cls: 'warn' }, run: { d: GH.dot, cls: 'warn' }, ok: { d: GH.check, cls: 'ok' }, muted: null,
-};
-
-function row(p: PrSummary, h: HostState): string {
-  const s = prStatus(p);
-  const need = needsYou(p);
-  const on = !!h.pr && prKey(h.pr) === prKey(p);
-  const state = p.state === 'merged' ? 'merged' : p.isDraft ? 'draft' : 'open';
-  const lead = { open: 'Open', draft: 'Draft', merged: 'Merged' }[state];
-  const mark = MARK[s.tone] ?? (p.unresolvedThreads ? { d: GH.comment, cls: '' } : null);
-  const meta = need ? `${p.mine ? 'yours' : p.author} · ${ago(p.updatedAt)}` : s.label;
-  return `<button type="button" class="row${on ? ' on' : ''}" data-pr="${esc(prKey(p))}" aria-pressed="${on}">
-    <span class="lead ${state}" role="img" aria-label="${lead} pull request">${oct(GH[state])}</span>
-    <span class="rt"><span class="t${need ? ' b' : ''}">${esc(p.title)}</span>${need ? `<span class="ask" title="${esc(s.label)}">${esc(s.label)}</span>` : ''}
-      <span class="meta"><span class="ref">${esc(short(p.repo))}#${p.number}</span><span class="m">${esc(meta)}</span>${mark ? `<span class="mark ${mark.cls}" role="img" aria-label="${esc(s.label)}" title="${esc(s.label)}">${oct(mark.d)}</span>` : ''}</span></span>
-  </button>`;
-}
-
-const GROUPS: Record<Group, string> = { priority: 'Priority', repo: 'Repository', milestone: 'Milestone' };
-
-function listPane(h: HostState): string {
-  const body = sections(h).map((sec) => {
-    const open = !view.closed.includes(sec.key);
-    const nn = sec.prs.filter(needsYou).length;
-    return `<div class="sec"><button type="button" class="sh" data-sec="${esc(sec.key)}" aria-expanded="${open}"><span class="sn${sec.mono ? ' mono' : ''}">${esc(sec.name)}</span><span class="sc">${sec.prs.length}</span>${sec.showNeed && nn ? `<span class="need">${nn} ${nn === 1 ? 'needs' : 'need'} you</span>` : ''}<span class="grow"></span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>
-      ${open ? sec.prs.map((p) => row(p, h)).join('') + (sec.prs.length ? '' : '<span class="none">No pull requests here.</span>') : ''}</div>`;
-  }).join('');
-  return `<nav class="list" aria-label="Pull requests">
-    <div class="lhead"><span class="brand">Review Desk</span><label class="ctl" title="Group the list">${I.group}Group: ${GROUPS[view.group]}<select id="group" aria-label="Group pull requests by">${(Object.keys(GROUPS) as Group[]).map((g) => `<option value="${g}"${g === view.group ? ' selected' : ''}>${GROUPS[g]}</option>`).join('')}</select></label></div>
-    <button type="button" class="scope" data-do="scope" title="Choose what to review">${esc(h.scope)}${h.sample ? ' · sample' : ''}</button>
-    ${h.loading && !h.queue.length ? '<span class="none"><span class="spin"></span>Loading pull requests</span>' : body || '<span class="none">No open pull requests.</span>'}
-  </nav>`;
+function intro(h: HostState): string {
+  return `<div class="pad intro"><header><h1>How Review Desk works</h1><p class="mu">From a pull request to a merge, in three steps.</p></header>
+    <ol class="steps">
+      <li><b>Pick a pull request</b><span>Home lists them all, across your repositories. Each row says what’s wrong or waiting.</span></li>
+      <li><b>Analyze it</b><span>Claude checks the review findings and failing checks, and lists the decisions that need you.</span></li>
+      <li><b>Decide, then send</b><span>Your choices go to Claude as one request. Code changes come back for you to read before they’re pushed.</span></li>
+    </ol>
+    <div class="hact"><button type="button" class="btn primary" data-do="intro"${firstPr(h) ? '' : ' disabled'}>Open the first one that needs you</button><button type="button" class="btn" data-do="home">See all pull requests</button></div></div>`;
 }
 
 /* ---------- The brief ---------- */
@@ -167,6 +132,11 @@ function openRow(pr: PrDetail, b: Brief, c: Choices): string {
   return b.decisions.find((d) => !decided(d, c))?.id ?? '';
 }
 
+/** A code change as the agent has it ready: each file's hunks, added and removed lines marked. */
+function diff(changes: BriefChange[]): string {
+  return changes.map((c) => `<div class="diff"><div class="dpath">${esc(c.path)}</div>${parsePatch(c.patch).map((l) => (l.kind === 'gap' ? '' : `<div class="dl ${l.kind}"><span class="dn">${l.newNo ?? l.oldNo ?? ''}</span><span class="dm">${l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ''}</span><span class="dt">${esc(l.text)}</span></div>`)).join('')}</div>`).join('');
+}
+
 const evidence = (lines: BriefLine[]) => lines.map((l) => `<p class="ev">${l.who ? `<b>${esc(l.who)}</b> ` : ''}${esc(l.text)}</p>`).join('');
 
 function decisionRow(d: BriefDecision, c: Choices, open: boolean): string {
@@ -175,28 +145,43 @@ function decisionRow(d: BriefDecision, c: Choices, open: boolean): string {
   const said = chosen(d, c);
   const option = (id: string, title: string, detail: string, rec: boolean) => `<button type="button" role="radio" class="opt${pick === id ? ' on' : ''}${rec ? ' rec' : ''}" aria-checked="${pick === id}" data-pick="${esc(d.id)}" data-option="${esc(id)}"><span class="radio"></span><span class="ot"><b>${esc(title)}</b><span>${esc(detail)}</span></span>${rec ? '<span class="pill">Recommended</span>' : ''}</button>`;
   const showEv = view.evidence.includes(d.id);
+  const asked = c.asked.includes(d.id);
+  // An option whose change is ready can be read before it's picked.
+  const change = (o: { id: string; changes?: BriefChange[] }) => {
+    if (!o.changes) return '';
+    const key = `${d.id}|${o.id}`;
+    const shown = view.changes.includes(key);
+    return `<button type="button" class="more sub" data-chg="${esc(key)}" aria-expanded="${shown}"><span class="tw${shown ? ' open' : ''}">${I.chev}</span>${shown ? 'Hide' : 'Show'} the change</button>${shown ? `<div class="sub">${diff(o.changes)}</div>` : ''}`;
+  };
   const body = !open ? '' : `<div class="body">
-    <div class="kind"><b>${KIND[d.kind]}</b>${d.severity != null ? `<span class="sev">P${d.severity}</span>` : ''}<span>${esc(d.source)}</span></div>
+    <div class="kind"><b>${KIND[d.kind]}</b>${d.severity != null ? `<span class="sev">P${d.severity}</span>` : ''}<span>${esc(d.source)}</span>${d.again ? `<span class="pill">Raised again by ${esc(d.again)}</span>` : ''}</div>
     <div class="act${done ? '' : ' wait'}">
       ${d.why ? `<p>${esc(d.why)}</p>` : ''}
-      <div class="opts" role="radiogroup" aria-label="${esc(d.title)}">${d.options.map((o) => option(o.id, o.title, o.detail, !!o.recommended)).join('')}${option(OTHER, 'Something else', 'Tell Claude what to do instead.', false)}</div>
+      <div class="opts" role="radiogroup" aria-label="${esc(d.title)}">${d.options.map((o) => option(o.id, o.title, o.detail, !!o.recommended) + change(o)).join('')}${option(DISMISS, 'Not a problem', 'Nothing changes. Claude drafts a reply that says so.', false)}${option(OTHER, 'Something else', 'Tell Claude what to do instead.', false)}</div>
       ${pick === OTHER ? `<div class="field"><label for="note-${esc(d.id)}">Your instruction to Claude</label><textarea id="note-${esc(d.id)}" data-note="${esc(d.id)}" rows="2" placeholder="Say what Claude should do instead">${esc(c.notes[d.id] ?? '')}</textarea></div>` : ''}
     </div>
-    ${d.evidence.length ? `<button type="button" class="more" data-ev="${esc(d.id)}" aria-expanded="${showEv}"><span class="tw${showEv ? ' open' : ''}">${I.chev}</span>${showEv ? 'Hide' : 'Show'} evidence${d.ref ? ` <span class="mono">${esc(d.ref)}</span>` : ''}</button>${showEv ? `<div class="evs">${evidence(d.evidence)}</div>` : ''}` : ''}
+    <div class="foot">${d.evidence.length ? `<button type="button" class="more" data-ev="${esc(d.id)}" aria-expanded="${showEv}"><span class="tw${showEv ? ' open' : ''}">${I.chev}</span>${showEv ? 'Hide' : 'Show'} evidence${d.ref ? ` <span class="mono">${esc(d.ref)}</span>` : ''}</button>` : '<span></span>'}
+      <span class="askrow">${asked ? '<span class="mu">Asked in chat</span>' : ''}<button type="button" class="lnk" data-ask="${esc(d.id)}">${asked ? 'Ask again' : 'Ask Claude about this'}</button></span></div>
+    ${showEv ? `<div class="evs">${evidence(d.evidence)}</div>` : ''}
   </div>`;
   return `<div class="item" id="row-${esc(d.id)}"><button type="button" class="ih" data-row="${esc(d.id)}" aria-expanded="${open}">
     ${done ? `<span class="st ok">${I.check}</span>` : '<span class="st"><span class="dot"></span></span>'}
-    <span class="it${!done || open ? ' b' : ''}">${esc(d.title)}</span><span class="out${done ? '' : ' need'}">${done ? `You · ${esc(said)}` : 'Decision needed'}</span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${body}</div>`;
+    <span class="it${!done || open ? ' b' : ''}">${esc(d.title)}</span>${asked ? `<span class="chat" role="img" aria-label="Asked in chat" title="Asked in chat">${oct(GH.comment)}</span>` : ''}<span class="out${done ? '' : ' need'}">${done ? `You · ${esc(said)}` : 'Decision needed'}</span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${body}</div>`;
 }
 
 function handledRow(x: BriefHandled, c: Choices, open: boolean): string {
-  const over = c.overruled.includes(x.id);
+  const ready = x.status === 'ready';
+  const over = ready && c.overruled.includes(x.id);
   const fix = x.kind === 'fix';
-  const body = !open ? '' : `<div class="body">${evidence(x.evidence)}
-    <div class="hact"><button type="button" class="btn" data-over="${esc(x.id)}">${over ? 'Undo' : fix ? 'Skip this fix' : 'Reopen finding'}</button>${over ? `<span class="hint">${fix ? 'Claude won’t change this. The finding stays open on GitHub.' : 'Claude will draft a fix and bring it back for your decision.'}</span>` : ''}</div></div>`;
+  const applied = x.status === 'applied';
+  const outcome = over ? (fix ? 'You · Skipped' : 'You · Reopened') : applied ? 'Changed on your machine · not pushed' : x.status === 'done' ? (fix ? 'Pushed' : 'Reply posted') : x.outcome;
+  const body = !open ? '' : `<div class="body">${x.again ? `<p class="note">Raised again by ${esc(x.again)}. It stays settled unless you reopen it.</p>` : ''}${evidence(x.evidence)}
+    ${x.changes ? `<div class="shown"><span class="sl">${applied ? 'The change, as made on your machine' : x.status === 'done' ? 'The change' : 'The change, if you approve'}</span>${diff(x.changes)}</div>` : ''}
+    ${x.reply ? `<div class="shown"><span class="sl">${x.status === 'done' ? 'The reply, as posted' : 'The reply, posted under your name'}</span><blockquote class="quote">${esc(x.reply)}</blockquote></div>` : ''}
+    ${ready ? `<div class="hact"><button type="button" class="btn" data-over="${esc(x.id)}">${over ? 'Undo' : fix ? 'Skip this fix' : 'Reopen finding'}</button>${over ? `<span class="hint">${fix ? 'Claude won’t change this. The finding stays open on GitHub.' : 'Claude will draft a fix and bring it back for your decision.'}</span>` : ''}</div>` : applied ? '<span class="hint">Read the change above. It is pushed only when you send it.</span>' : ''}</div>`;
   return `<div class="item" id="row-${esc(x.id)}"><button type="button" class="ih" data-row="${esc(x.id)}" aria-expanded="${open}">
-    <span class="st ${over ? 'over' : 'ok'}">${over ? I.undo : I.check}</span>
-    <span class="it${open ? ' b' : ''}">${esc(x.title)}</span><span class="out">${over ? (fix ? 'You · Skipped' : 'You · Reopened') : esc(x.outcome)}</span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${body}</div>`;
+    ${applied ? '<span class="st"><span class="dot"></span></span>' : `<span class="st ${over ? 'over' : 'ok'}">${over ? I.undo : I.check}</span>`}
+    <span class="it${open || applied ? ' b' : ''}">${esc(x.title)}</span><span class="out${applied ? ' need' : ''}">${x.again ? 'Raised again · ' : ''}${esc(outcome)}</span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${body}</div>`;
 }
 
 function decisions(pr: PrDetail, b: Brief, h: HostState): string {
@@ -205,8 +190,8 @@ function decisions(pr: PrDetail, b: Brief, h: HostState): string {
   const open = openRow(pr, b, c);
   const rest = [t.handled ? `${t.handled} handled for you` : '', t.byYou ? `${t.byYou} decided by you` : ''].filter(Boolean).join(' · ');
   const notes = [
-    h.sentAt ? `<p class="note">Sent to Claude ${ago(h.sentAt)}. This brief updates when Claude writes back.</p>` : '',
-    isStale(b, pr) ? '<p class="note warn">New commits were pushed after this brief was written. <button type="button" class="lnk" data-do="prepare">Ask Claude to update it</button></p>' : '',
+    h.sentAt ? `<p class="note">Sent to Claude ${ago(h.sentAt)}. This list updates when Claude writes back.</p>` : '',
+    isStale(b, pr) ? '<p class="note warn">New commits were pushed after this was analyzed. <button type="button" class="lnk" data-do="prepare">Analyze again</button></p>' : '',
   ].join('');
   return `<div class="dh"><h2>Decisions</h2><span class="tally">${rest}${rest && t.needed ? ' · ' : ''}${t.needed ? `<b class="need">${plural(t.needed, 'decision')} needed</b>` : ''}</span></div>${notes}
     <div class="items">${b.decisions.map((d) => decisionRow(d, c, open === d.id)).join('')}${b.handled.map((x) => handledRow(x, c, open === x.id)).join('')}</div>`;
@@ -214,22 +199,155 @@ function decisions(pr: PrDetail, b: Brief, h: HostState): string {
 
 const TONE_ICON: Record<Tone, string> = { ok: `<span class="st ok">${I.check}</span>`, bad: `<span class="st bad">${I.x}</span>`, warn: `<span class="st warn">${oct(GH.alert)}</span>`, run: '<span class="st"><span class="dot"></span></span>', muted: '<span class="st"><span class="dot quiet"></span></span>' };
 
-const isReady = (pr: PrDetail, h: HostState) => { const s = prStatus(pr); return s.label === 'Ready to merge' && s.who === 'you' && !mergeBlocker(pr, h.queue); };
-
-/** A PR with no brief: what state it's in, and GitHub's merge conditions as one list. */
-function statusCard(pr: PrDetail, h: HostState): string {
+const conflicted = (pr: PrDetail) => pr.mergeable === false || pr.mergeState === 'dirty';
+type Step = 'merge' | 'codex' | 'codexwait' | 'ready' | 'depmerge' | 'update' | 'prepare' | 'done' | 'wait' | 'none';
+/**
+ * Before a PR is analyzed, the one main thing the page offers for it. Whatever it is, its button sits where the
+ * thing it acts on is shown: asking Codex on Codex's row, updating the branch on the out-of-date row, analyzing
+ * on the list of what's open. Only the steps that finish the PR (merge, approve, ready for review) are in the bar.
+ * A draft of yours goes to agents first and people second. A new Codex round is never automatic, and after
+ * AGENT_ROUNDS the next step is a person.
+ */
+function nextStep(pr: PrDetail, h: HostState): Step {
   const s = prStatus(pr);
-  const mine = s.who === 'you' && pr.state === 'open';
-  const ready = isReady(pr, h);
-  const text = pr.state === 'merged' ? '' : ready ? 'Nothing is left to decide.' : mine ? 'No brief yet. Claude checks each review finding against the code and sorts out what needs you.' : '';
-  return `<section class="card"><span class="lbl${mine ? ' need' : ''}">${mine ? 'Action needed' : 'No action needed'}</span><h2>${esc(s.label)}</h2>${text ? `<p>${text}</p>` : ''}
-    ${pr.state === 'open' ? `<div class="conds">${mergeReadiness(pr, h.queue, h.user).map((it) => `<div class="cond">${TONE_ICON[it.tone]}<span>${esc(it.text)}</span></div>`).join('')}</div>` : ''}</section>`;
+  if (pr.state !== 'open') return 'none';
+  if (mergeStanding(pr, h.queue, h.expected) === 'ready') return 'merge';
+  if (pr.isDraft) {
+    if (!pr.mine) return 'none';
+    const r = codexRound(pr);
+    if (r.waiting) return 'codexwait';
+    if (r.done && (r.open || generalComments(pr).length)) return 'prepare';
+    if (!r.done || (r.stale && r.done < AGENT_ROUNDS)) return 'codex';
+    return 'ready';
+  }
+  if (isDependabot(pr) && !pr.mine && !conflicted(pr) && !pr.checks.failed && !pr.checks.pending && pr.reviewDecision !== 'changes_requested') return 'depmerge';
+  if (s.label === 'Approved · behind base' && s.who === 'you') return 'update';
+  if (s.who === 'you') return 'prepare';
+  // You approved someone else's: they merge it. Merging is still there, but it isn't the job.
+  if (!pr.mine && pr.myReview === 'approved') return 'done';
+  return pr.mine ? 'wait' : 'none';
+}
+/** The comment that asks Codex for a review: the reader's own from settings when they have one. */
+const codex = (h: HostState) => h.actions.find((a) => /codex/i.test(`${a.label} ${a.comment}`)) ?? { label: 'Request Codex review', comment: CODEX_ASK };
+
+/** A comment's point in one line: no Markdown, no badge images, no P0–P3 marker (the row shows that itself). */
+const gist = (t: string) => t.replace(/!\[[^\]]*\]\([^)]*\)/g, '').replace(/<[^>]+>/g, '').replace(/[*_`#>]/g, '').replace(/\s+/g, ' ').trim().replace(/^P[0-3]\b[\s:.-]*/i, '').slice(0, 160);
+/** The summary as it will read on GitHub, near enough: headings and bold as bold, code as code. */
+const plain = (md: string) => esc(md).replace(/^### (.+)$/gm, '<b>$1</b>').replace(/\*\*(.+?)\*\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<span class="mono">$1</span>');
+const sevTag = (n: number | null | undefined) => (n != null ? `<span class="sev${n === 0 ? ' bad' : n === 1 ? ' warn' : ''}">P${n}</span>` : '<span class="sev none"></span>');
+const openLink = (url: string, what: string) => (url && /^https?:\/\/[^/]+\/./.test(url) ? `<button type="button" class="lnk" data-ext="${esc(url)}" aria-label="${esc(what)} on GitHub">Open${I.ext}</button>` : '');
+const toggle = (key: string, on: boolean, what: string) => `<button type="button" class="btn sm" data-row="${esc(key)}" aria-expanded="${on}" aria-label="${on ? 'Hide' : 'Show'} ${esc(what)}">${on ? 'Hide' : 'Show'}<span class="tw${on ? ' open' : ''}">${I.chev}</span></button>`;
+
+/**
+ * A PR that hasn't been analyzed: what's fine in one line, then everything still open as one list. A row Claude
+ * can take on has a checkbox, and the Analyze button sits on the list, so what it will do is what is ticked.
+ * A row with its own next step (update the branch, open the PR below, view a log) carries that button itself.
+ */
+function openCard(pr: PrDetail, h: HostState): string {
+  if (pr.state !== 'open') return `<div class="dh"><h2>${esc(prStatus(pr).label)}</h2></div>`;
+  const key = prKey(pr);
+  const step = nextStep(pr, h);
+  const ready = mergeReadiness(pr, h.queue, h.user);
+  const plan = analysisPlan(pr, h.expected);
+  const skip = view.skip[key] ?? [];
+  const shown = view.open[key] ?? '';
+  const off = h.busy ? ' disabled' : '';
+  const rows: string[] = [];
+  let count = 0;
+  const row = (lead: string, title: string, detail: string, acts = '', body = '', cls = '') => {
+    if (!cls) count++;
+    rows.push(`<div class="or${cls}"><div class="orh">${lead}<span class="ort"><b>${title}</b>${detail ? `<span>${detail}</span>` : ''}</span>${acts ? `<span class="ora">${acts}</span>` : ''}</div>${body}</div>`);
+  };
+  const tick = (it: PlanItem) => `<input type="checkbox" class="ck" data-skip="${esc(it.key)}"${skip.includes(it.key) ? '' : ' checked'} aria-label="Have Claude look at: ${esc(it.title)}">`;
+  const planned = (kind: PlanItem['kind']) => plan.filter((it) => it.kind === kind);
+  const log = (name: string, label: string) => { const r = pr.checkRuns.find((x) => x.name === name); return r?.url ? `<button type="button" class="lnk" data-ext="${esc(r.url)}" aria-label="${label} for ${esc(name)} on GitHub">${label}${I.ext}</button>` : ''; };
+
+  const stack = ready.find((it) => it.key === 'stack');
+  if (stack?.pr) row(TONE_ICON.warn, esc(stack.text), 'This pull request is stacked on it', `<button type="button" class="btn sm" data-pr="${esc(stack.pr)}">Open it</button>`);
+  const base = ready.find((it) => it.key === 'base' && it.tone !== 'ok');
+  if (base) row(TONE_ICON.warn, esc(base.text), 'Updating runs the checks again', conflicted(pr) ? '' : `<button type="button" class="btn${step === 'update' ? ' primary' : ' sm'}" data-do="update"${off}>Update branch</button>`);
+  for (const it of [...planned('update'), ...planned('conflicts')]) row(tick(it), esc(it.title), esc(it.detail));
+  for (const it of planned('check')) {
+    const name = it.key.slice('check:'.length);
+    const required = pr.checkRuns.find((r) => r.name === name)?.required;
+    row(tick(it), esc(it.title), esc(it.detail), `${log(name, 'View log')}${required ? '' : `<button type="button" class="btn sm" data-expect="${esc(name)}">It’s expected</button>`}`);
+  }
+  // A check you called expected stays in sight, settled, with the way to take that back.
+  for (const r of pr.checkRuns.filter((x) => h.expected.includes(x.name) && x.status === 'completed' && x.conclusion !== 'success' && x.conclusion !== 'neutral' && x.conclusion !== 'skipped')) {
+    row(TONE_ICON.muted, `${esc(r.name)} is failing`, 'You said that’s expected', `${log(r.name, 'View log')}<button type="button" class="btn sm" data-expect="${esc(r.name)}">Undo</button>`, '', ' settled');
+  }
+  for (const r of pr.checkRuns.filter((x) => x.status !== 'completed')) row(TONE_ICON.run, esc(r.name), `Running · ${r.required ? 'required to merge' : 'not required to merge'}`, log(r.name, 'View run'));
+  for (const it of planned('rereview')) row(tick(it), esc(it.title), esc(it.detail));
+  for (const it of planned('threads')) {
+    const threads = pr.conversation.flatMap((x) => (x.kind === 'thread' && !x.resolved ? [x] : [])).sort((a, b) => (a.severity ?? 9) - (b.severity ?? 9));
+    const list = shown !== it.key ? '' : `<div class="fl">${threads.map((t) => `<div class="fi">${sevTag(t.severity)}<span class="fit"><span class="mono">${esc(t.path.split('/').pop())}${t.line ? `:${t.line}` : ''}</span><span>${esc(gist(t.comments[0]?.text ?? ''))}</span></span><span class="mu">${esc(t.comments[0]?.author ?? '')}</span>${openLink(t.comments[0]?.url ?? '', 'Open the thread')}</div>`).join('')}</div>`;
+    row(tick(it), esc(it.title), esc(it.detail), toggle(it.key, shown === it.key, 'the threads'), list);
+  }
+  for (const it of planned('comments')) {
+    const list = shown !== it.key ? '' : `<div class="fl">${generalComments(pr).map((c) => `<div class="fi"><span class="sev none"></span><span class="fit"><span>${esc(gist(c.text))}</span></span><span class="mu">${esc(c.author)}</span>${openLink(c.url, 'Open the comment')}</div>`).join('')}</div>`;
+    row(tick(it), esc(it.title), esc(it.detail), toggle(it.key, shown === it.key, 'the comments'), list);
+  }
+  const approval = ready.find((it) => it.key === 'approval' && it.tone !== 'ok');
+  // A draft isn't up for approval yet, so the missing approval isn't something that's open.
+  if (approval && !pr.isDraft) row(TONE_ICON[approval.tone], esc(approval.text), '');
+
+  const fine = ready.filter((it) => it.tone === 'ok' || (it.tone === 'muted' && it.key !== 'approval')).map((it) => esc(it.text));
+  const picked = plan.filter((it) => !skip.includes(it.key)).length;
+  const label = !plan.length ? 'Analyze this PR' : picked > 1 ? `Analyze these ${picked}` : picked ? 'Analyze this one' : 'Analyze';
+  const says = !plan.length ? 'No review findings yet. Claude reviews the whole change and brings back decisions.' : picked ? 'Claude checks each one against the code and brings back decisions.' : 'Tick what Claude should look at.';
+  const heading = count ? 'Still open' : step === 'merge' ? 'Ready to merge' : step === 'done' ? 'Your part is done' : 'Nothing is open';
+  const under = count ? '' : step === 'merge' ? 'Nothing is left to decide.' : step === 'done' ? `${esc(pr.author)} merges it.` : '';
+  return `<div class="dh"><h2>${heading}</h2>${count ? `<span class="tally"><b class="need">${plural(count, 'thing')}</b></span>` : ''}</div>${under ? `<p class="note">${under}</p>` : ''}
+    ${fine.length ? `<p class="fine">${TONE_ICON.ok}<span>${fine.join(' · ')}</span></p>` : ''}
+    <div class="items">${rows.join('')}<div class="of"><span class="hint">${says}</span><button type="button" class="btn${step === 'prepare' ? ' primary' : ''}" data-do="prepare"${plan.length && !picked ? ' disabled' : off}>${label}</button></div></div>`;
+}
+
+const SAID: Record<string, string> = { approved: 'Approved', changes_requested: 'Requested changes', commented: 'Commented', requested: 'Asked, hasn’t reviewed yet' };
+
+/**
+ * Everyone who has reviewed the PR or been asked to, agents and people alike, each with where their review stands.
+ * A review is asked for on its reviewer's row. Your own Claude's findings stay private, listed under its row,
+ * until you choose which to post. The last row is the summary of what was settled, for the next reviewer.
+ */
+function reviews(pr: PrDetail, h: HostState): string {
+  if (pr.state !== 'open') return '';
+  const step = nextStep(pr, h);
+  const off = h.busy ? ' disabled' : '';
+  const rows: string[] = [];
+  const row = (lead: string, title: string, detail: string, acts = '', body = '') => rows.push(`<div class="or"><div class="orh">${lead}<span class="ort"><b>${title}</b>${detail ? `<span>${detail}</span>` : ''}</span>${acts ? `<span class="ora">${acts}</span>` : ''}</div>${body}</div>`);
+  const av = (name: string) => `<span class="av">${esc(name.charAt(0).toUpperCase())}</span>`;
+  const pick = (who: 'codex' | 'claude') => { const now = view.scope[who] ?? 'all'; return `<label class="btn pick sm" title="What the review looks at">${esc(SCOPES.find((x) => x.scope === now)!.label)}${I.down}<select data-scope="${who}" aria-label="What the review looks at">${SCOPES.map((x) => `<option value="${x.scope}"${x.scope === now ? ' selected' : ''}>${esc(x.label)}</option>`).join('')}</select></label>`; };
+  const openBy = (login: string) => pr.conversation.filter((it) => it.kind === 'thread' && !it.resolved && it.comments[0]?.author === login).length;
+
+  const r = codexRound(pr);
+  if (r.done || r.waiting || pr.mine) {
+    const detail = r.waiting ? `Reviewing${r.askedAt ? ` · asked ${ago(r.askedAt)}` : ''}` : !r.done ? 'Not asked yet'
+      : [r.reviewedAt ? `Reviewed ${ago(r.reviewedAt)}` : 'Reviewed', r.done > AGENT_ROUNDS ? `${r.done} rounds` : `round ${r.done} of ${AGENT_ROUNDS}`, r.open ? `<span class="warn">${plural(r.open, 'finding')} open</span>` : 'nothing open', r.stale ? '<span class="warn">new commits since</span>' : '', r.done >= AGENT_ROUNDS ? 'time for a person' : ''].filter(Boolean).join(' · ');
+    row(av('C'), 'Codex', detail, pr.mine && !r.waiting ? `${pick('codex')}<button type="button" class="btn${step === 'codex' ? ' primary' : ' sm'}" data-do="codex" title="Posts a comment on the pull request that asks Codex"${off}>${r.done ? 'Request another review' : 'Request review'}</button>` : '');
+  }
+  for (const p of pr.reviewers.filter((x) => !isCodex(x.login))) {
+    const at = pr.conversation.flatMap((it) => (it.kind === 'review' && it.comment.author === p.login ? [it.comment.createdAt] : [])).at(-1);
+    const n = openBy(p.login);
+    const name = p.login === h.user ? 'You' : p.login;
+    row(av(name), esc(name), [`${SAID[p.state] ?? ''}${at && p.state !== 'requested' ? ` ${ago(at)}` : ''}`, n ? `${plural(n, 'thread')} open` : ''].filter(Boolean).join(' · '));
+  }
+  const mine = h.drafts.filter((d) => !d.replyTo);
+  const kept = mine.filter((d) => d.from === 'you' && !d.sent).length;
+  const list = !mine.length ? '' : `<div class="fl">${mine.map((d) => `<div class="fi">${sevTag(d.severity)}<span class="fit"><span class="mono">${esc(d.path.split('/').pop())}${d.line ? `:${d.line}` : ''}</span><span>${esc(gist(d.body))}</span></span>${d.from === 'you' ? '<span class="mu">Kept</span>' : `<button type="button" class="btn sm" data-keep="${esc(d.id)}">Keep</button>`}<button type="button" class="btn sm" data-del="${esc(d.id)}" aria-label="Delete this finding">Delete</button></div>`).join('')}${kept ? `<div class="of"><span class="hint">Posted on GitHub under your name, as one review.</span><button type="button" class="btn" data-do="postkept"${off}>Post ${plural(kept, 'kept finding')}</button></div>` : ''}</div>`;
+  row(av('Y'), 'Your Claude', mine.length ? `${plural(mine.length, 'finding')}, private until you post ${mine.length === 1 ? 'it' : 'them'}` : 'Not run. Its findings stay private until you post them', `${pick('claude')}<button type="button" class="btn sm" data-do="review">Review</button>`, list);
+
+  const sum = h.brief ? summaryState(pr, h.brief, choicesNow(h), h.expected, h.user) : null;
+  if (sum) {
+    const words = view.summary ? `<div class="fl"><blockquote class="quote pre">${plain(sum.text.split('\n').slice(1).join('\n').trim())}</blockquote></div>` : '';
+    row(`<span class="st">${I.reply}</span>`, 'Summary for reviewers', !sum.posted ? 'Not posted. One comment that says what was settled and why' : `Posted ${ago(sum.posted.at)} · ${sum.current ? 'up to date' : '<span class="warn">out of date</span>'}`,
+      `<button type="button" class="btn sm" data-do="summary" aria-expanded="${view.summary}">${view.summary ? 'Hide' : 'Show'}<span class="tw${view.summary ? ' open' : ''}">${I.chev}</span></button>${sum.current ? '' : `<button type="button" class="btn sm" data-do="postsummary" title="Posts it on the pull request under your name"${off}>${sum.posted ? 'Update summary' : 'Post summary'}</button>`}`, words);
+  }
+  return `<div class="dh sec"><h2>Reviews</h2></div><div class="items">${rows.join('')}</div>`;
 }
 
 function about(pr: PrDetail, h: HostState): string {
   const c = pr.checks;
   const checks = c.failed ? `<span class="bad">${plural(c.failed, 'check')} failing</span>` : c.pending ? `<span class="warn">${plural(c.pending, 'check')} running</span>` : c.total ? `<span class="ok">${c.total} passed</span>` : '<span class="mu">None</span>';
-  const review = mergeReadiness(pr, h.queue, h.user).find((it) => it.key === 'approval');
   const summary = h.brief?.summary || pr.body.trim().split('\n')[0] || '';
   const fact = (k: string, v: string) => `<div class="fact"><dt>${k}</dt><dd>${v}</dd></div>`;
   return `<aside class="about" aria-label="About this pull request"><h2>About this pull request</h2>${summary ? `<p>${esc(summary)}</p>` : ''}
@@ -237,24 +355,89 @@ function about(pr: PrDetail, h: HostState): string {
       ${fact('Branch', `<button type="button" class="chip copy" data-do="copy" title="${copied ? 'Copied' : 'Copy branch name'}" aria-label="${copied ? 'Copied' : 'Copy branch name'}">${esc(pr.headRef)}${copied ? I.check : I.copy}</button><span class="mu">into</span><span class="chip">${esc(pr.baseRef)}</span>${pr.mergeState === 'behind' ? '<span class="warn">behind</span>' : ''}`)}
       ${fact('Changes', `<b class="ok">+${pr.additions}</b><b class="bad">−${pr.deletions}</b><span class="mu">in ${plural(pr.files.length, 'file')}</span>`)}
       ${fact('Checks', checks)}
-      ${review ? fact('Review', esc(review.text)) : ''}
       ${pr.linear ? fact('Issue', `<span class="chip">${esc(pr.linear.key)}</span>`) : ''}
       ${pr.milestone ? fact('Milestone', esc(pr.milestone.title)) : ''}</dl>
-    <div class="fresh"><span role="status">${h.brief ? `Brief updated ${ago(h.brief.updatedAt)}` : h.updatedAt ? `Checked GitHub ${ago(h.updatedAt)}` : ''}</span><button type="button" class="lnk" data-do="refresh">${I.refresh}Refresh</button></div>
+    <div class="fresh"><span role="status">${h.brief ? `Analyzed ${ago(h.brief.updatedAt)}` : h.updatedAt ? `Checked GitHub ${ago(h.updatedAt)}` : ''}</span><button type="button" class="lnk" data-do="refresh">${I.refresh}Refresh</button></div>
   </aside>`;
+}
+
+const REVIEWED: Record<string, string> = { approved: 'you approved it', changes_requested: 'you requested changes', commented: 'you commented' };
+
+/**
+ * Whose pull request it is and what's asked of you on it. It changes what every button here does: on yours, Claude
+ * changes your branch; on someone else's, what you send becomes your review.
+ */
+function role(pr: PrDetail): string {
+  const due = pr.milestone?.dueOn ? `<span>${esc(pr.milestone.title)} due ${new Date(pr.milestone.dueOn).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>` : '';
+  if (pr.mine) return `<span class="av">Y</span><b>Your pull request</b>${due}`;
+  const said = pr.myReview ? REVIEWED[pr.myReview] ?? '' : '';
+  const asked = pr.state !== 'open' ? said.charAt(0).toUpperCase() + said.slice(1) : pr.reviewRequested ? `Review requested from you${pr.requestedAt ? ` ${ago(pr.requestedAt)}` : ''}` : pr.myReview ? `You’re reviewing it: ${REVIEWED[pr.myReview]}` : 'You’re reviewing it';
+  return `<span class="av">${esc(pr.author.charAt(0).toUpperCase())}</span><b>${esc(pr.author)}’s pull request</b>${asked ? `<span>${asked}</span>` : ''}${due}`;
 }
 
 function brief(h: HostState): string {
   const pr = h.pr;
-  if (!pr) return h.loading ? '<div class="empty"><span class="spin"></span>Loading</div>' : '<div class="empty">Choose a pull request from the list.</div>';
-  return `<div class="pad"><header class="ph"><h1>${esc(pr.title)}</h1><span class="pmeta">${pr.mine ? '' : `<span>${esc(pr.author)}’s</span>`}<button type="button" class="lnk mono" data-ext="${esc(pr.url)}" title="Open on GitHub" aria-label="Open ${esc(pr.repo)}#${pr.number} on GitHub">${esc(pr.repo)}#${pr.number}${I.ext}</button></span></header>
-    <div class="cols"><div class="main">${h.brief ? decisions(pr, h.brief, h) : statusCard(pr, h)}</div>${about(pr, h)}</div></div>`;
+  if (!pr) {
+    if (h.intro) return intro(h);
+    // A pull request on its way in, or the very first load: nothing to list yet.
+    if (h.loading && (h.view === 'pr' || !h.queue.length)) return '<div class="empty"><span class="spin"></span>Loading</div>';
+    return home(h);
+  }
+  return `<div class="pad"><header class="ph"><div class="pt"><button type="button" class="lnk backl" data-do="home">${I.back}All pull requests</button><h1>${esc(pr.title)}</h1><p class="role">${role(pr)}</p></div><span class="pmeta"><button type="button" class="lnk mono" data-ext="${esc(pr.url)}" title="Open on GitHub" aria-label="Open ${esc(pr.repo)}#${pr.number} on GitHub">${esc(pr.repo)}#${pr.number}${I.ext}</button></span></header>
+    <div class="cols"><div class="main">${h.brief ? decisions(pr, h.brief, h) : openCard(pr, h)}${reviews(pr, h)}</div>${about(pr, h)}</div></div>`;
+}
+
+/* ---------- Home: every pull request that involves you, across repositories, by what it needs ---------- */
+
+/** Groups you act on start unfolded; the rest start folded, so the page opens on what needs you. */
+const UNFOLDED = ['needs', 'mine', 'deps'];
+const groupOpen = (bucket: string) => view.groups[bucket] ?? UNFOLDED.includes(bucket);
+const TONE_CLASS: Record<Tone, string> = { bad: 'bad', warn: 'warn', ok: 'ok', run: '', muted: 'mu' };
+
+/**
+ * The same groups and the same words as the sidebar (queueGroups, prRow), with room for more: whose it is, which
+ * repository, when it last changed. A row opens its pull request; the group of dependency updates carries the
+ * one action that covers several pull requests at once.
+ */
+function home(h: HostState): string {
+  const repos = [...new Set(h.queue.map((p) => p.repo))].sort();
+  const repo = repos.includes(view.repo) ? view.repo : '';
+  const shown = h.queue.filter((p) => (view.filter === 'mine' ? p.mine : view.filter === 'review' ? !p.mine : true) && (!repo || p.repo === repo));
+  const desk = { outlook: h.outlook, working: h.working };
+  const order = view.sort === 'updated' ? (a: PrSummary, b: PrSummary) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+    : view.sort === 'oldest' ? (a: PrSummary, b: PrSummary) => Date.parse(a.createdAt) - Date.parse(b.createdAt) : null;
+  const openCount = h.queue.filter((p) => p.state === 'open').length;
+  const row = (p: PrSummary) => {
+    const r = prRow(p, h.queue, desk);
+    const why = r.description || prStatus(p).label;
+    const icon = p.state === 'merged' ? oct(GH.merged) : p.isDraft ? oct(GH.draft) : oct(GH.open);
+    return `<button type="button" class="hr" data-pr="${esc(prKey(p))}"><span class="hi ${p.state === 'merged' ? 'merged' : p.isDraft ? 'mu' : TONE_CLASS[r.tone] || 'ok'}">${icon}</span>
+      <span class="ht"><b>${esc(p.title)}</b><span class="hs"><span class="mono">${esc(repos.length > 1 ? `${p.repo.split('/')[1] ?? p.repo}#${p.number}` : `#${p.number}`)}</span><span>${p.mine ? 'yours' : `by ${esc(p.author)}`}</span><span class="${TONE_CLASS[r.tone]}">${esc(why)}</span></span></span>
+      <span class="hu">${ago(p.updatedAt)}</span></button>`;
+  };
+  const clean = bulkMergeable(h.queue).length;
+  const bulk = h.busy === 'bulk' && h.bulk ? `<button type="button" class="btn sm" disabled>Merging ${Math.min(h.bulk.done + 1, h.bulk.total)} of ${h.bulk.total}</button>`
+    : clean ? `<button type="button" class="btn sm" data-do="bulk"${h.busy ? ' disabled' : ''}>Merge ${plural(clean, 'clean update')}</button>` : '';
+  const groups = queueGroups(shown, h.blockerLabels).map((g) => {
+    const on = groupOpen(g.bucket);
+    const prs = order ? [...g.prs].sort(order) : g.prs;
+    return `<section class="hgrp"><div class="hg"><button type="button" class="hgb" data-group="${g.bucket}" aria-expanded="${on}"><span class="tw${on ? ' open' : ''}">${I.chev}</span><b>${esc(g.label)}</b><span class="mu">${g.prs.length}</span></button>${g.bucket === 'deps' ? bulk : ''}</div>${on ? `<div class="items">${prs.map(row).join('')}</div>` : ''}</section>`;
+  }).join('');
+  const seg = (id: View['filter'], label: string) => `<button type="button" role="radio" aria-checked="${view.filter === id}" class="sg${view.filter === id ? ' on' : ''}" data-filter="${id}">${label}</button>`;
+  const select = (id: string, label: string, options: [string, string][], now: string) => `<label class="btn pick sm">${esc(options.find(([v]) => v === now)?.[1] ?? label)}${I.down}<select id="${id}" aria-label="${label}">${options.map(([v, t]) => `<option value="${esc(v)}"${v === now ? ' selected' : ''}>${esc(t)}</option>`).join('')}</select></label>`;
+  return `<div class="pad home"><header class="ph"><div class="pt"><h1>Your pull requests</h1><p class="role"><span>${openCount ? `${openCount} open${repos.length > 1 ? ` across ${repos.length} repositories` : repos[0] ? ` in ${esc(repos[0])}` : ''}` : 'None open'}</span></p></div>
+      <div class="fresh"><span role="status">${h.loading ? '<span class="spin"></span>Checking GitHub' : h.updatedAt ? `Checked GitHub ${ago(h.updatedAt)}` : ''}</span><button type="button" class="lnk" data-do="refresh">${I.refresh}Refresh</button></div></header>
+    ${h.notice ? `<div class="notice" role="status"><span>${esc(h.notice)}</span><button type="button" class="lnk" data-do="dismiss">Dismiss</button></div>` : ''}
+    <div class="hc"><div class="seg" role="radiogroup" aria-label="Which pull requests">${seg('all', 'All')}${seg('mine', 'Yours')}${seg('review', 'To review')}</div>
+      ${repos.length > 1 ? select('hrepo', 'Repository', [['', 'All repositories'], ...repos.map((x): [string, string] => [x, x.split('/')[1] ?? x])], repo) : ''}
+      ${select('hsort', 'Order', [['next', 'What to do next'], ['updated', 'Recently updated'], ['oldest', 'Oldest first']], view.sort)}</div>
+    ${groups || `<div class="empty">${h.queue.length ? 'Nothing matches.' : 'No open pull requests.'}</div>`}</div>`;
 }
 
 /* ---------- The bar along the bottom: the request and the one main button ---------- */
 
 const VERB: Record<MergeMethod, string> = { squash: 'Squash and merge', merge: 'Merge pull request', rebase: 'Rebase and merge' };
-const ITEM_ICON: Record<RequestItem['kind'], string> = { decision: I.check, open: I.ask, fix: I.fix, reply: I.reply, reopen: I.undo };
+const ITEM_ICON: Record<RequestItem['kind'], string> = { decision: I.check, open: I.ask, fix: I.fix, reply: I.reply, reopen: I.undo, push: I.push };
 
 function bar(h: HostState): string {
   const pr = h.pr;
@@ -266,28 +449,57 @@ function bar(h: HostState): string {
     const items = requestItems(b, c);
     const needed = tally(b, c).needed;
     const ok = canSend(b, c);
-    const note = ok ? 'Nothing is pushed or posted until you agree in Claude.' : 'Choose an option to send.';
+    // What sending does and doesn't do. Replies go out as shown; a code change is made on your machine and comes back to be read first.
+    const pushOnly = ok && items.every((i) => i.kind === 'push' || i.kind === 'open');
+    const note = !ok ? 'Choose an option to send.' : pushOnly ? 'Pushes only the changes you’ve read.' : 'Replies post as shown. Code changes come back here before they’re pushed.';
     const list = view.bar ? `<div class="req">${items.map((it) => `<button type="button" class="ri" data-goto="${esc(it.id)}" title="Show on page"><span class="rk">${ITEM_ICON[it.kind]}</span><span class="rtx"><span class="rt1${it.kind === 'open' ? ' need' : ''}">${esc(it.title)}</span>${it.detail ? `<span class="rt2">${esc(it.detail)}</span>` : ''}</span><span class="rg">${I.goto}</span></button>`).join('')}<span class="reqnote">${note}</span></div>` : '';
+    // Once the request is with Claude this PR waits on it, so the way on is the next one that needs you.
+    const next = h.sentAt ? h.queue.filter((p) => p.state === 'open' && prKey(p) !== prKey(pr) && !h.working.includes(prKey(p)) && priority(p).section === 'you').sort(priorityOrder({ queue: h.queue, blockerLabels: h.blockerLabels }))[0] : undefined;
     return wrap(`<button type="button" class="bt" data-do="bar" aria-expanded="${view.bar}"><span class="tw up${view.bar ? ' open' : ''}">${I.chev}</span><b>${h.sentAt ? 'Request sent' : 'Your request'}</b><span class="mu">${plural(items.length, 'item')}</span></button>
       ${needed && ok ? `<button type="button" class="warnb" data-do="needed" title="Show the decision">${oct(GH.alert)}${plural(needed, 'decision')} needed <span class="lnk">Show</span></button>` : ''}
       <span class="barnote">${note}</span>
-      <button type="button" class="btn ${h.sentAt ? '' : 'primary'}" data-do="send"${ok ? '' : ' disabled'}>${h.sentAt ? 'Send again' : 'Send to Claude'}</button>`, list);
+      ${pr.mine && pr.isDraft ? `<button type="button" class="btn" data-do="ready"${h.busy ? ' disabled' : ''}>Ready for review</button>` : ''}
+      ${!pr.mine && pr.myReview !== 'approved' ? `<button type="button" class="btn${items.length ? '' : ' primary'}" data-do="approve"${h.busy ? ' disabled' : ''}>Approve</button>` : ''}
+      <button type="button" class="btn ${h.sentAt || !items.length ? '' : 'primary'}" data-do="send"${ok ? '' : ' disabled'}>${h.sentAt ? 'Send again' : pushOnly ? 'Push changes' : 'Send to Claude'}</button>
+      ${next ? `<button type="button" class="btn primary" data-pr="${esc(prKey(next))}">Next pull request</button>` : ''}`, list);
   }
-  if (isReady(pr, h)) {
-    const method = view.method && pr.mergeMethods.includes(view.method) ? view.method : pr.mergeMethods[0] ?? 'squash';
+  const method = view.method && pr.mergeMethods.includes(view.method) ? view.method : pr.mergeMethods[0] ?? 'squash';
+  const step = nextStep(pr, h);
+  if (step === 'merge') {
     return wrap(`<b>Ready to merge</b><span class="barnote">GitHub is checked again before merging.</span>
       ${pr.mergeMethods.length > 1 ? `<label class="btn pick" title="Choose a merge method">Method${I.down}<select id="method" aria-label="Merge method">${pr.mergeMethods.map((m) => `<option value="${m}"${m === method ? ' selected' : ''}>${VERB[m]}</option>`).join('')}</select></label>` : ''}
       <button type="button" class="btn primary" data-do="merge" data-method="${method}"${h.busy ? ' disabled' : ''}>${VERB[method]}</button>`);
   }
-  if (prStatus(pr).who === 'you') {
-    return wrap('<b>No brief yet</b><span class="barnote">Claude writes it; nothing is changed or posted.</span><button type="button" class="btn primary" data-do="prepare">Prepare brief</button>');
+  // Not analyzed. The bar holds only what finishes the PR: merging, your verdict as a reviewer, taking a draft out
+  // of draft, closing a dependency update. Everything else has its button where the thing it acts on is shown.
+  const off = h.busy ? ' disabled' : '';
+  const btn = (label: string, attrs: string, primary = false) => `<button type="button" class="btn${primary ? ' primary' : ''}" ${attrs}${off}>${label}</button>`;
+  const r = codexRound(pr);
+  const dep = isDependabot(pr) && !pr.mine;
+  const closeDep = dep ? btn('Close this update', 'data-do="closedep"') : '';
+  const ready = (primary = false) => btn('Ready for review', 'data-do="ready"', primary);
+  if (step === 'codex') return wrap(`<b>Draft</b><span class="barnote">${r.stale ? 'New commits since Codex reviewed.' : 'Agents review first, then people.'}</span>${ready()}`);
+  if (step === 'codexwait') return wrap(`<b>Codex is reviewing</b><span class="barnote">${r.askedAt ? `Asked ${ago(r.askedAt)}. ` : ''}Its findings show up here.</span>${ready()}`);
+  if (step === 'ready') return wrap(`<b>Draft</b><span class="barnote">${r.done >= AGENT_ROUNDS ? `${r.done} agent rounds done. Time for a person.` : 'Codex reviewed. Nothing is open.'}</span>${ready(true)}`);
+  if (step === 'depmerge') return wrap(`<b>Dependabot update</b><span class="barnote">Checks passed and nothing conflicts.</span>${closeDep}${btn('Approve and merge', `data-do="approvemerge" data-method="${method}"`, true)}`);
+  if (step === 'done') return wrap(`<b>Approved</b><span class="barnote">Your part is done. ${esc(pr.author)} merges it.</span>${mergeBlocker(pr, h.queue) ? '' : btn(VERB[method], `data-do="merge" data-method="${method}"`)}`);
+  if (step !== 'prepare') return '';
+  if (rcOpen && !pr.mine) {
+    return wrap(`<label class="rcl" for="rc"><b>What needs to change?</b></label><textarea id="rc" class="rc" rows="2" aria-label="What needs to change">${esc(rcText)}</textarea>
+      ${btn('Cancel', 'data-do="rccancel"')}<button type="button" class="btn primary" data-do="rcsend"${rcText.trim() && !h.busy ? '' : ' disabled'}>Request changes</button>`);
   }
-  return '';
+  // Dependabot can't act on a review, so its updates get merge or close, never "request changes".
+  const review = !pr.mine && !dep && pr.myReview !== 'approved' ? btn('Request changes', 'data-do="rc"') + btn('Approve', 'data-do="approve"') : '';
+  // GitHub would allow the merge, but something is still open: it's offered quietly, and names what's open before it runs.
+  const anyway = mergeStanding(pr, h.queue, h.expected) === 'anyway' ? btn(VERB[method], `data-do="merge" data-method="${method}" title="You’re told what is still open, and asked to confirm"`) : '';
+  const buttons = `${closeDep}${pr.mine && pr.isDraft ? ready() : ''}${review}${anyway}`;
+  if (!buttons) return '';
+  return wrap(`<b>${anyway ? 'Approved' : !pr.mine && !dep ? 'Your review' : esc(prStatus(pr).label)}</b><span class="barnote">${anyway ? 'Some things are still open.' : ''}</span>${buttons}`);
 }
 
 /* ---------- Render ---------- */
 
-const SCROLLERS = ['.list', '.scroll', '.req'];
+const SCROLLERS = ['.scroll', '.req'];
 
 function render(): void {
   if (!host) return;
@@ -296,7 +508,7 @@ function render(): void {
   const scrolls = SCROLLERS.map((sel) => app.querySelector<HTMLElement>(sel)?.scrollTop ?? 0);
   const active = document.activeElement instanceof HTMLTextAreaElement ? { id: document.activeElement.id, at: document.activeElement.selectionStart } : null;
   const err = h.error ? `<div class="err" role="alert">${esc(h.error)}<button type="button" class="btn" data-do="refresh">Try again</button></div>` : '';
-  app.innerHTML = `<div class="rd">${listPane(h)}<main class="pane"><div class="scroll">${err}${brief(h)}</div>${bar(h)}</main></div>`;
+  app.innerHTML = `<div class="rd"><main class="pane"><div class="scroll">${err}${brief(h)}</div>${bar(h)}</main></div>`;
   SCROLLERS.forEach((sel, i) => { const el = app.querySelector<HTMLElement>(sel); if (el && scrolls[i]) el.scrollTop = scrolls[i]!; });
   if (active?.id) {
     const el = document.getElementById(active.id) as HTMLTextAreaElement | null;
@@ -323,9 +535,6 @@ window.addEventListener('message', (e: MessageEvent<ToWebview>) => {
     // What was typed has reached the host once its notes say the same.
     for (const [k, v] of typing) { const [pr, id] = k.split('|'); if (host.pr && pr === prKey(host.pr) && host.choices.notes[id ?? ''] === v) typing.delete(k); }
     render();
-    // One screen always shows a PR: with none open, open the first one that needs you (or the first there is).
-    const first = sections(host).flatMap((s) => s.prs)[0];
-    if (!host.pr && !host.loading && host.view === 'queue' && first) send({ type: 'openPr', key: prKey(first) });
   } else if (msg.type === 'toast') {
     const t = document.getElementById('toast')!;
     t.textContent = msg.text;
@@ -339,6 +548,7 @@ window.addEventListener('message', (e: MessageEvent<ToWebview>) => {
 let noteTimer: number | undefined;
 document.addEventListener('input', (e) => {
   const t = e.target as HTMLTextAreaElement;
+  if (t.id === 'rc') { rcText = t.value; render(); return; }
   const id = t.dataset?.note;
   if (!id || !host?.pr) return;
   typing.set(`${prKey(host.pr)}|${id}`, t.value);
@@ -349,19 +559,30 @@ document.addEventListener('input', (e) => {
 });
 
 document.addEventListener('change', (e) => {
-  const t = e.target as HTMLSelectElement;
-  if (t.id === 'group') save({ group: t.value as Group });
-  else if (t.id === 'method') save({ method: t.value as MergeMethod });
+  const t = e.target as HTMLSelectElement & HTMLInputElement;
+  if (t.id === 'method') save({ method: t.value as MergeMethod });
+  else if (t.id === 'hrepo') save({ repo: t.value });
+  else if (t.id === 'hsort') save({ sort: t.value as View['sort'] });
+  else if (t.dataset.scope) save({ scope: { ...view.scope, [t.dataset.scope]: t.value as ReviewScope } });
+  else if (t.dataset.skip && host?.pr) {
+    const key = prKey(host.pr);
+    const was = view.skip[key] ?? [];
+    save({ skip: { ...view.skip, [key]: t.checked ? was.filter((k) => k !== t.dataset.skip) : [...was, t.dataset.skip] } });
+  }
 });
 
 document.addEventListener('click', (e) => {
-  const t = (e.target as HTMLElement).closest<HTMLElement>('[data-pr],[data-sec],[data-row],[data-pick],[data-over],[data-ev],[data-goto],[data-ext],[data-do]');
+  const t = (e.target as HTMLElement).closest<HTMLElement>('[data-pr],[data-group],[data-filter],[data-expect],[data-keep],[data-del],[data-row],[data-pick],[data-over],[data-ev],[data-chg],[data-ask],[data-goto],[data-ext],[data-do]');
   if (!t || (t as HTMLButtonElement).disabled || !host) return;
   const d = t.dataset;
   const pr = host.pr;
   if (d.pr) { if (!pr || prKey(pr) !== d.pr) send({ type: 'openPr', key: d.pr }); }
-  else if (d.sec) save({ closed: view.closed.includes(d.sec) ? view.closed.filter((k) => k !== d.sec) : [...view.closed, d.sec] });
-  else if (d.row && pr && host.brief) save({ open: { ...view.open, [prKey(pr)]: openRow(pr, host.brief, choicesNow(host)) === d.row ? '' : d.row } });
+  else if (d.group) save({ groups: { ...view.groups, [d.group]: !groupOpen(d.group) } });
+  else if (d.filter) save({ filter: d.filter as View['filter'] });
+  else if (d.expect) send({ type: 'expectCheck', name: d.expect });
+  else if (d.keep) send({ type: 'keepDraft', id: d.keep });
+  else if (d.del) send({ type: 'deleteDraft', id: d.del });
+  else if (d.row && pr) save({ open: { ...view.open, [prKey(pr)]: (host.brief ? openRow(pr, host.brief, choicesNow(host)) : view.open[prKey(pr)] ?? '') === d.row ? '' : d.row } });
   else if (d.pick && d.option && pr && host.brief) {
     // Keep the row open on "Something else" (there's an instruction to write); otherwise let it move on to the next decision.
     const open = { ...view.open };
@@ -372,12 +593,31 @@ document.addEventListener('click', (e) => {
   }
   else if (d.over) send({ type: 'overrule', id: d.over });
   else if (d.ev) save({ evidence: view.evidence.includes(d.ev) ? view.evidence.filter((k) => k !== d.ev) : [...view.evidence, d.ev] });
+  else if (d.chg) save({ changes: view.changes.includes(d.chg) ? view.changes.filter((k) => k !== d.chg) : [...view.changes, d.chg] });
+  else if (d.ask) send({ type: 'ask', decision: d.ask });
   else if (d.goto) goTo(d.goto);
   else if (d.ext) send({ type: 'openExternal', url: d.ext });
   else if (d.do === 'bar') save({ bar: !view.bar });
   else if (d.do === 'needed' && pr && host.brief) { const c = choicesNow(host); const next = host.brief.decisions.find((x) => !decided(x, c)); if (next) goTo(next.id); }
   else if (d.do === 'send') send({ type: 'sendRequest' });
-  else if (d.do === 'prepare') send({ type: 'prepareBrief' });
+  else if (d.do === 'prepare') send({ type: 'prepareBrief', skip: pr ? view.skip[prKey(pr)] ?? [] : [] });
+  else if (d.do === 'home') send({ type: 'back' });
+  else if (d.do === 'bulk') send({ type: 'mergeDependabot' });
+  else if (d.do === 'dismiss') send({ type: 'dismissNotice' });
+  else if (d.do === 'codex') send({ type: 'comment', body: codexAsk(view.scope.codex ?? 'all', codex(host).comment) });
+  else if (d.do === 'review') send({ type: 'reviewWithAgent', scope: view.scope.claude ?? 'all' });
+  else if (d.do === 'postkept') send({ type: 'submitReview', event: 'COMMENT', body: '' });
+  else if (d.do === 'summary') save({ summary: !view.summary });
+  else if (d.do === 'postsummary') send({ type: 'postSummary' });
+  else if (d.do === 'intro') send({ type: 'introDone', open: true });
+  else if (d.do === 'update') send({ type: 'updateBranch' });
+  else if (d.do === 'ready') send({ type: 'markReady' });
+  else if (d.do === 'approve') send({ type: 'approve' });
+  else if (d.do === 'approvemerge') send({ type: 'approveMerge', method: (d.method as MergeMethod) ?? 'squash' });
+  else if (d.do === 'closedep') send({ type: 'closeDependabot' });
+  else if (d.do === 'rc') { rcOpen = true; render(); document.getElementById('rc')?.focus(); }
+  else if (d.do === 'rccancel') { rcOpen = false; render(); }
+  else if (d.do === 'rcsend' && rcText.trim()) { send({ type: 'submitReview', event: 'REQUEST_CHANGES', body: rcText.trim() }); rcOpen = false; rcText = ''; render(); }
   else if (d.do === 'merge') send({ type: 'merge', method: (d.method as MergeMethod) ?? 'squash' });
   else if (d.do === 'refresh') send({ type: 'refresh' });
   else if (d.do === 'scope') send({ type: 'switchRepository' });

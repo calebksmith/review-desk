@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { briefFor, briefPath, briefPrompt, buildRequest, canSend, chosen, decided, EMPTY_CHOICES, isStale, parseBrief, requestItems, requestPath, requestPrompt, tally } from '../src/brief';
+import { analysisPlan, askPrompt, briefFor, briefPath, briefPrompt, generalComments, buildRequest, canSend, chosen, decided, EMPTY_CHOICES, isStale, outlook, parseBrief, requestItems, requestPath, requestPrompt, tally } from '../src/brief';
 import { OTHER, type Brief, type Choices, type PrDetail } from '../src/protocol';
 import { sampleBrief } from '../src/sample-briefs';
 import { SampleSource } from '../src/sample';
@@ -120,7 +120,15 @@ describe('prompts', () => {
     const text = requestPrompt(await pr(), req, { brief: '/repo/.review-desk/x/brief.json', request: '/repo/.review-desk/x/request.json' });
     expect(text).toContain('/repo/.review-desk/x/request.json');
     expect(text).not.toContain('"choice"');
-    expect(text).toContain('don’t push or post anything until I agree');
+    expect(text).toContain('Push only the changes listed under "push"');
+  });
+
+  it('opens a question with the decision and asks that nothing is recorded without a yes', async () => {
+    const d = brief().decisions[0]!;
+    const text = askPrompt(await pr(), d, '/repo/.review-desk/x/brief.json');
+    expect(text).toContain(d.title);
+    expect(text).toContain('ask me before recording it');
+    expect(text.endsWith('My question: ')).toBe(true);
   });
 
   it('pastes the request when the repo isn’t open here', async () => {
@@ -133,6 +141,132 @@ describe('prompts', () => {
     expect(text).toContain('/repo/.review-desk/x/brief.json');
     expect(text).toContain('with file and line');
     expect(text).toContain('"headSha": "9d07f3e"');
+  });
+
+  it('names each failing check in the brief request, and asks whether the failure is expected', async () => {
+    const base = await pr();
+    const failed = { name: 'Cypress', app: 'GitHub Actions', status: 'completed' as const, conclusion: 'failure' as const, url: 'https://github.com/x/runs/1', summary: null, failedStep: 'Run e2e', excerpt: null, required: true };
+    const text = briefPrompt({ ...base, checkRuns: [failed] }, null);
+    expect(text).toContain('1 check is failing: Cypress (required to merge), at "Run e2e" https://github.com/x/runs/1.');
+    expect(text).toContain('an option to leave it failing');
+    expect(briefPrompt({ ...base, checkRuns: [] }, null)).not.toContain('failing');
+  });
+
+  it('counts reviews and comments that are not on a line of code as findings to read', async () => {
+    const base = await pr();
+    const say = (author: string, text: string) => ({ author, text, html: text, createdAt: '', url: '', isNew: false });
+    const conversation = [
+      { kind: 'review' as const, verdict: 'commented' as const, comment: say('chatgpt-codex-connector', 'The retry has no upper bound.') },
+      { kind: 'comment' as const, comment: say('dana', 'This breaks the export page for admins.') },
+      { kind: 'review' as const, verdict: 'approved' as const, comment: say('sam', '  ') },
+      { kind: 'comment' as const, comment: say(base.author, 'Pushed a fix.') },
+      { kind: 'comment' as const, comment: say('dana', '@codex review') },
+    ];
+    const withTalk = { ...base, checkRuns: [], conversation };
+    // An empty approval, the author's own note and a bare command aren't findings.
+    expect(generalComments(withTalk).map((c) => c.author)).toEqual(['chatgpt-codex-connector', 'dana']);
+    expect(analysisPlan(withTalk)).toEqual([{ key: 'comments', kind: 'comments', title: '2 comments not on a line of code', detail: 'From chatgpt-codex-connector and dana' }]);
+    expect(briefPrompt(withTalk, null)).not.toContain('no review findings');
+    expect(briefPrompt(withTalk, null)).toContain('2 review comments from chatgpt-codex-connector and dana aren’t attached to a line of code.');
+    // Asking a bot for a review with a focus, and Review Desk's own summary, aren't findings either.
+    const more = [...conversation, { kind: 'comment' as const, comment: say('dana', '@codex review for security problems') }, { kind: 'comment' as const, comment: say('dana', '<!-- review-desk:summary -->\n### Review summary') }];
+    expect(generalComments({ ...base, conversation: more })).toHaveLength(2);
+  });
+
+  it('asks whether a Dependabot update is needed, with merge, fix or close as the options', async () => {
+    const bump = { ...(await pr()), author: 'dependabot', conversation: [] };
+    expect(analysisPlan(bump)[0]).toMatchObject({ key: 'update', title: 'What this update changes' });
+    expect(briefPrompt(bump, null)).toContain('merge it, fix what it breaks, or close it');
+  });
+
+  it('lists what is open as rows, and asks for exactly the rows that are ticked', async () => {
+    const base = await pr();
+    const failed = { name: 'Cypress', app: 'GitHub Actions', status: 'completed' as const, conclusion: 'failure' as const, url: null, summary: null, failedStep: null, excerpt: null };
+    const stuck = { ...base, checkRuns: [failed], mergeable: false, conversation: [] };
+    expect(analysisPlan(stuck).map((it) => [it.key, it.title])).toEqual([['conflicts', `Conflicts with ${base.baseRef}`], ['check:Cypress', 'Cypress is failing']]);
+    const text = briefPrompt(stuck, null);
+    expect(text).toContain(`The branch conflicts with ${base.baseRef}.`);
+    expect(text).toContain('1 check is failing: Cypress.');
+    expect(text).toContain('There are no review findings to check.');
+    expect(briefPrompt({ ...base, mergeable: true, mergeState: 'clean' }, null)).not.toContain('conflicts with');
+    // Unticked: left out of the request. Called expected: named as something to leave alone, and no longer a row.
+    const skipped = briefPrompt(stuck, null, { skip: ['conflicts'] });
+    expect(skipped).not.toContain('The branch conflicts with');
+    expect(skipped).toContain('1 check is failing: Cypress.');
+    expect(analysisPlan(stuck, ['Cypress']).map((it) => it.key)).toEqual(['conflicts']);
+    const known = briefPrompt(stuck, null, { expected: ['Cypress'] });
+    expect(known).not.toContain('Find why each one fails');
+    expect(known).toContain('Cypress is failing and I’ve said that’s expected. Leave it alone.');
+  });
+
+  it('counts threads by how serious they are and who raised them', async () => {
+    const base = await pr();
+    const say = (author: string) => ({ author, text: 'x', html: 'x', createdAt: '', url: '', isNew: false });
+    const thread = (author: string, severity: number | null, resolved = false) => ({ kind: 'thread' as const, id: `${author}${severity}`, path: 'a.ts', line: 1, resolved, outdated: false, severity, comments: [say(author)] });
+    const busy = { ...base, checkRuns: [], conversation: [thread('codex', 0), thread('codex', 1), thread('sam', null), thread('sam', 1, true)] };
+    expect(analysisPlan(busy)).toEqual([{ key: 'threads', kind: 'threads', title: '3 unresolved threads', detail: '1 P0 · 1 P1 · 1 other · from codex and sam' }]);
+  });
+
+  it('holds every finding to a gate, merges repeats, and keeps what was settled', async () => {
+    const base = await pr();
+    const text = briefPrompt(base, '.review-desk/x/brief.json');
+    // The gate: shown, likely, and caused by this pull request.
+    expect(text).toContain('You can show it');
+    expect(text).toContain('likely in real use');
+    expect(text).toContain('caused by what this pull request changes');
+    // What fails the gate is kept, labelled, and can be reopened.
+    expect(text).toContain('"Not reproduced"');
+    expect(text).toContain('"Outside this pull request"');
+    expect(text).toContain('Never drop a finding');
+    // The same problem from two reviewers or two rounds is one item, and settled items stay settled.
+    expect(text).toContain('Findings that describe the same problem are one item');
+    expect(text).toContain('If .review-desk/x/brief.json already exists, read it first');
+    expect(text).toContain('set its "again"');
+    // The whole pull request, not the latest commit.
+    expect(text).toContain(`every commit from ${base.baseRef} to the head`);
+  });
+
+  it('lets you call a decision not a problem, and keeps a finding that was raised again marked', () => {
+    const b = parseBrief({ decisions: [{ id: 'd1', title: 'Retry has no limit', again: 'Codex', options: [{ id: 'a', title: 'Cap it' }, { id: 'b', title: 'Leave it' }] }], handled: [{ id: 'h1', title: 'Old one', again: 'Codex' }] }, { repo: 'acme/web', number: 1 })!;
+    expect(b.decisions[0]!.again).toBe('Codex');
+    expect(b.handled[0]!.again).toBe('Codex');
+    const c = { ...EMPTY_CHOICES, picks: { d1: 'dismiss' } };
+    expect(decided(b.decisions[0]!, c)).toBe(true);
+    expect(chosen(b.decisions[0]!, c)).toBe('Not a problem');
+    const req = buildRequest(b, c);
+    expect(req.decisions).toEqual([{ id: 'd1', title: 'Retry has no limit', choice: 'dismiss' }]);
+    expect(requestPrompt({ repo: 'acme/web', number: 1, title: 't', url: '', headRef: 'h', baseRef: 'main' } as never, req, null)).toContain('judged not a real problem');
+  });
+});
+
+describe('what you approve is shown first', () => {
+  it('keeps a fix’s change, an option’s change and a reply’s exact words', () => {
+    const b = brief();
+    expect(b.handled[0]!.changes?.[0]?.path).toBe('src/lib/analytics.ts');
+    expect(b.decisions[0]!.options[0]!.changes?.[0]?.patch).toContain('redact(req.path)');
+    expect(b.handled[1]!.reply).toContain('company names can’t contain it');
+  });
+
+  it('drops a change that names no file or has no hunk', () => {
+    const b = parseBrief({ handled: [{ title: 'Fix', kind: 'fix', changes: [{ path: 'a.ts', patch: 'no hunk here' }, { patch: '@@ -1 +1 @@\n-a\n+b' }, { path: 'b.ts', patch: '@@ -1 +1 @@\n-a\n+b' }] }] }, at)!;
+    expect(b.handled[0]!.changes).toEqual([{ path: 'b.ts', patch: '@@ -1 +1 @@\n-a\n+b' }]);
+  });
+
+  it('asks to push only changes already made and read, and never applies them twice', () => {
+    const b = parseBrief({ handled: [{ id: 'a', kind: 'fix', title: 'Made', status: 'applied' }, { id: 'b', kind: 'fix', title: 'Ready' }, { id: 'c', kind: 'reply', title: 'Posted', status: 'done' }] }, at)!;
+    expect(requestItems(b, EMPTY_CHOICES).map((i) => i.kind)).toEqual(['fix', 'push']);
+    expect(buildRequest(b, EMPTY_CHOICES)).toMatchObject({ apply: ['b'], push: ['a'], skip: [], reopen: [] });
+    // Once a change is made it can't be skipped from here.
+    expect(buildRequest(b, pick({}, { overruled: ['a', 'b'] }))).toMatchObject({ apply: [], push: ['a'], skip: ['b'] });
+  });
+});
+
+describe('outlook', () => {
+  it('says how many decisions are left and which is next', () => {
+    const b = brief();
+    expect(outlook(b, EMPTY_CHOICES)).toEqual({ total: 2, needed: 2, next: b.decisions[0]!.title });
+    expect(outlook(b, pick({ 'token-in-log': 'redact' }))).toEqual({ total: 2, needed: 1, next: b.decisions[1]!.title });
+    expect(outlook(b, pick({ 'token-in-log': 'redact', 'report-time-zone': 'yes' }))).toEqual({ total: 2, needed: 0, next: null });
   });
 });
 

@@ -20,7 +20,7 @@ const PR_FIELDS = `
   author { login }
   labels(first: 10) { nodes { name } }
   latestReviews(first: 20) { nodes { author { login } state commit { oid } } }
-  commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 100) { nodes {
+  commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100) { nodes {
     __typename
     ... on CheckRun { status conclusion }
     ... on StatusContext { state }
@@ -42,7 +42,7 @@ export interface RawPr {
   author: { login: string } | null;
   labels: { nodes: { name: string }[] };
   latestReviews: { nodes: { author: { login: string } | null; state: string; commit: { oid: string } | null }[] };
-  commits: { nodes: { commit: { statusCheckRollup: { contexts: { nodes: RawContext[] } } | null } }[] };
+  commits: { nodes: { commit: { committedDate?: string; statusCheckRollup: { contexts: { nodes: RawContext[] } } | null } }[] };
 }
 type RawContext =
   | { __typename: 'CheckRun'; status: string; conclusion: string | null }
@@ -58,6 +58,12 @@ function at(repo: string): { owner: string; repo: string } {
 const REPO_PRS = `
   open: pullRequests(states: OPEN, first: 50, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${PR_FIELDS} } }
   merged: pullRequests(states: MERGED, first: 10, orderBy: { field: UPDATED_AT, direction: DESC }) { nodes { ${PR_FIELDS} } }`;
+
+/** Review threads come a page at a time: up to a thousand are read for one PR. */
+const THREAD_PAGE = 100;
+const THREAD_PAGES = 10;
+const THREAD_FIELDS = `pageInfo { hasNextPage endCursor } nodes { id isResolved isOutdated path line originalLine comments(first: 30) { nodes { ${COMMENT_FIELDS} } } }`;
+interface ThreadPage { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: RawThread[] }
 
 export class GitHubSource implements DataSource {
   readonly sample = false;
@@ -130,7 +136,7 @@ export class GitHubSource implements DataSource {
       comments: { nodes: RawComment[] };
       reviews: { nodes: RawReview[] };
       pending: { nodes: { author: { login: string } | null; comments: { totalCount: number } }[] };
-      threads: { nodes: RawThread[] };
+      threads: ThreadPage;
     } } }>(
       `query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {
         squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed
@@ -139,11 +145,23 @@ export class GitHubSource implements DataSource {
           comments(last: 50) { nodes { ${COMMENT_FIELDS} } }
           reviews(last: 50) { nodes { author { login } state submittedAt body bodyHTML url } }
           pending: reviews(states: PENDING, first: 1) { nodes { author { login } comments { totalCount } } }
-          threads: reviewThreads(first: 50) { nodes { id isResolved isOutdated path line originalLine comments(first: 30) { nodes { ${COMMENT_FIELDS} } } } } }
+          threads: reviewThreads(first: ${THREAD_PAGE}) { ${THREAD_FIELDS} } }
       } }`,
       { owner, name, number },
     );
     const raw = data.repository.pullRequest;
+    // A long review has more threads than one page holds. Every one is loaded, so the counts on the page agree
+    // with GitHub's and an analysis is never handed part of a review.
+    const threads = [...raw.threads.nodes];
+    for (let page = raw.threads.pageInfo, n = 1; page.hasNextPage && page.endCursor && n < THREAD_PAGES; n++) {
+      const more = await this.octokit.graphql<{ repository: { pullRequest: { threads: ThreadPage } } }>(
+        `query($owner: String!, $name: String!, $number: Int!, $after: String!) { repository(owner: $owner, name: $name) {
+          pullRequest(number: $number) { threads: reviewThreads(first: ${THREAD_PAGE}, after: $after) { ${THREAD_FIELDS} } } } }`,
+        { owner, name, number, after: page.endCursor },
+      );
+      threads.push(...more.repository.pullRequest.threads.nodes);
+      page = more.repository.pullRequest.threads.pageInfo;
+    }
     const viewed = new Map(raw.files.nodes.map((f) => [f.path, toViewed(f.viewerViewedState)]));
 
     const files = (await this.octokit.paginate(this.octokit.pulls.listFiles, { owner, repo: name, pull_number: number, per_page: 100 }))
@@ -216,7 +234,9 @@ export class GitHubSource implements DataSource {
       nodeId: raw.id,
       body: raw.body,
       bodyHtml: raw.bodyHTML,
-      conversation: toConversation(raw.comments.nodes, raw.reviews.nodes, raw.threads.nodes),
+      conversation: toConversation(raw.comments.nodes, raw.reviews.nodes, threads),
+      // The list's count stops at its own page of threads; with all of them loaded, this one is exact.
+      unresolvedThreads: threads.filter((t) => !t.isResolved).length,
       mergeMethods: mergeMethods(data.repository),
       compatibility,
       pendingReview: raw.pending.nodes.filter((r) => r.author?.login === me).map((r) => ({ comments: r.comments.totalCount }))[0] ?? null,
@@ -280,6 +300,12 @@ export class GitHubSource implements DataSource {
 
   async comment(pr: PrDetail, body: string): Promise<void> {
     await this.octokit.issues.createComment({ ...at(pr.repo), issue_number: pr.number, body });
+  }
+
+  async editComment(pr: PrDetail, url: string, body: string): Promise<void> {
+    const id = /#issuecomment-(\d+)$/.exec(url)?.[1];
+    if (!id) throw new Error('That comment can’t be updated from here.');
+    await this.octokit.issues.updateComment({ ...at(pr.repo), comment_id: Number(id), body });
   }
 
   /**
@@ -377,6 +403,11 @@ export class GitHubSource implements DataSource {
   async updateBranch(pr: PrDetail): Promise<void> {
     await this.octokit.pulls.updateBranch({ ...at(pr.repo), pull_number: pr.number, expected_head_sha: pr.headSha });
   }
+
+  /** REST can't take a PR out of draft; only this GraphQL mutation can. */
+  async markReady(pr: PrDetail): Promise<void> {
+    await this.octokit.graphql('mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { clientMutationId } }', { id: pr.nodeId });
+  }
 }
 
 /**
@@ -442,6 +473,7 @@ export function toSummary(p: RawPr, me: string, requested = false): PrSummary {
     deletions: p.deletions,
     updatedAt: p.updatedAt,
     headSha: p.headRefOid,
+    headAt: p.commits.nodes[0]?.commit.committedDate ?? null,
     isDraft: p.isDraft,
     state: p.state === 'MERGED' ? 'merged' : 'open',
     labels: p.labels.nodes.map((l) => l.name),

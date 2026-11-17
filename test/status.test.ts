@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { toMergeState, mergeMethods } from '../src/github';
 import type { PrDetail, PrSummary } from '../src/protocol';
-import { bulkMergeable, bulkSkipReason, byPriority, mergeBlocker, mergeReadiness, mergeSummary, mergeWarning, priority, prStatus } from '../src/status';
+import { bulkMergeable, bulkSkipReason, byPriority, mergeBlocker, mergeReadiness, mergeStanding, mergeSummary, mergeWarning, priority, prStatus } from '../src/status';
 
 const base: PrSummary = {
   repo: 'acme/web', number: 1, title: 't', author: 'a', url: '', additions: 0, deletions: 0, updatedAt: '', headSha: 'abc', isDraft: false, state: 'open',
@@ -34,9 +34,9 @@ describe('prStatus', () => {
 });
 
 describe('mergeReadiness', () => {
-  it('lists reviews, checks, conflicts, base and open threads, in GitHub order', () => {
+  it('lists the steps in the order the work happens: base, conflicts, checks, threads, then approval last', () => {
     const items = mergeReadiness(detail({ mergeState: 'behind', unresolvedThreads: 2, checks: { passed: 2, failed: 1, pending: 0, total: 3 } }));
-    expect(items.map((i) => [i.key, i.tone])).toEqual([['approval', 'muted'], ['checks', 'bad'], ['conflicts', 'ok'], ['base', 'warn'], ['threads', 'warn']]);
+    expect(items.map((i) => [i.key, i.tone])).toEqual([['base', 'warn'], ['conflicts', 'ok'], ['checks', 'bad'], ['threads', 'warn'], ['approval', 'muted']]);
     expect(items.find((i) => i.key === 'base')).toMatchObject({ text: 'Out of date with main', action: 'updateBranch' });
     expect(mergeReadiness(detail({ mergeable: false })).find((i) => i.key === 'conflicts')).toMatchObject({ tone: 'bad', action: 'fixConflicts' });
   });
@@ -67,6 +67,36 @@ describe('merge rules', () => {
     expect(mergeBlocker(detail({ mergeState: 'behind' }))).toBe(null);
     expect(mergeBlocker(detail({ mergeable: false }))).toMatch(/conflicts/);
     expect(mergeBlocker(detail({ checks: { passed: 0, failed: 1, pending: 0, total: 1 } }))).toBe(null);
+  });
+
+  it('still lets you merge when only optional checks fail and the rest is ready', () => {
+    const failing = { passed: 1, failed: 1, pending: 0, total: 2 };
+    const run = (required: boolean) => ({ name: 'Cypress', app: '', status: 'completed' as const, conclusion: 'failure' as const, url: null, summary: null, failedStep: null, excerpt: null, required });
+    expect(mergeStanding(detail({ myReview: 'approved', checks: failing, checkRuns: [run(false)] }))).toBe('anyway');
+    // A required check, a missing approval, a draft or a conflict each take it away.
+    expect(mergeStanding(detail({ myReview: 'approved', checks: failing, checkRuns: [run(true)] }))).toBe(null);
+    expect(mergeStanding(detail({ checks: failing, checkRuns: [run(false)] }))).toBe(null);
+    expect(mergeStanding(detail({ myReview: 'approved', isDraft: true, checks: failing, checkRuns: [run(false)] }))).toBe(null);
+    expect(mergeStanding(detail({ myReview: 'approved', mergeable: false, checks: failing, checkRuns: [run(false)] }))).toBe(null);
+    expect(mergeStanding(detail({ myReview: 'approved' }))).toBe('ready');
+  });
+
+  it('is ready once the failing check is called expected, and never while a P0 or P1 finding is open', () => {
+    const failing = { passed: 1, failed: 1, pending: 0, total: 2 };
+    const run = { name: 'Cypress', app: '', status: 'completed' as const, conclusion: 'failure' as const, url: null, summary: null, failedStep: null, excerpt: null, required: false };
+    const thread = (severity: number | null) => ({ kind: 'thread' as const, id: 't', path: 'a.ts', line: 1, resolved: false, outdated: false, severity, comments: [] });
+    expect(mergeStanding(detail({ myReview: 'approved', checks: failing, checkRuns: [run] }), [], ['Cypress'])).toBe('ready');
+    expect(mergeStanding(detail({ myReview: 'approved', conversation: [thread(1)] }))).toBe('anyway');
+    // Unmarked threads don't hold a merge back; people leave those open all the time.
+    expect(mergeStanding(detail({ myReview: 'approved', conversation: [thread(null)] }))).toBe('ready');
+  });
+
+  it('says what a merge would leave open: findings and threads as well as checks', () => {
+    const thread = (severity: number | null) => ({ kind: 'thread' as const, id: 't', path: 'a.ts', line: 1, resolved: false, outdated: false, severity, comments: [] });
+    const run = { name: 'Cypress', app: '', status: 'completed' as const, conclusion: 'failure' as const, url: null, summary: null, failedStep: null, excerpt: null };
+    expect(mergeWarning(detail({ conversation: [thread(0), thread(1)] }))).toBe('1 P0 and 1 P1 findings are still open');
+    expect(mergeWarning(detail({ unresolvedThreads: 3 }))).toBe('3 threads are unresolved');
+    expect(mergeWarning(detail({ checks: { passed: 0, failed: 1, pending: 0, total: 1 }, checkRuns: [run], conversation: [thread(1)] }))).toBe('Cypress is failing and 1 P1 finding is still open');
   });
 
   it('warns about failing checks by name, without blocking', () => {

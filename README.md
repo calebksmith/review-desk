@@ -4,14 +4,22 @@ A VS Code panel for reviewing pull requests that coding agents wrote. It puts wh
 
 ## 1.0, in progress
 
-The panel is being rebuilt as one screen: the pull request list, the selected pull request's brief, and your request in a bar along the bottom. A brief is what the agents found, already sorted: the decisions only you can make, with their options, and the findings they fixed or ruled out, which you can overrule.
+The panel is being rebuilt as one screen for one pull request at a time: what was found, and your request in a bar along the bottom. The pull requests themselves are listed in one place only, the Review Desk sidebar. A brief is what the agents found, already sorted: the decisions only you can make, with their options, and the findings they fixed or ruled out, which you can overrule.
 
 What works on this branch:
 
-- **The list**, grouped by priority, repository or milestone. Nothing is ever hidden.
-- **The brief**: one Decisions list, one row open at a time, options with a recommendation where the agents have one, and "Something else" for your own instruction.
-- **Your request**: every decision and ready fix in one request per pull request. **Send to Claude** hands it to your agent.
-- **Prepare brief** on a pull request that has none, and **Merge** on one that is ready.
+- **Home.** With no pull request open, the panel lists every pull request that involves you, across repositories, grouped by what each needs. Filter to yours or to review, pick a repository, change the order. Dependabot's updates have a group of their own, with one button to merge the clean ones.
+- **The sidebar** shows the same groups and the same words in one line each, for moving between pull requests while one is open.
+- **How Review Desk works**, a three-step page shown on first use and from the sidebar's More Actions menu.
+- **Still open.** A pull request Claude hasn’t looked at shows what's fine in one line, then one list of what's open: failing checks (with **It’s expected** for a known failure), unresolved threads and comments (open them to read), conflicts. Tick what Claude should look at; **Analyze** sits on that list.
+- **Every finding passes a gate** before it reaches you: it can be shown, it is likely in real use, and it is caused by this pull request. What fails is kept, labelled ("Not reproduced", "Outside this pull request"), and can be reopened. The same problem from two reviewers or two rounds is one item, and what was settled stays settled ("Raised again").
+- **Reviews.** Codex, people and your own Claude each have a row. A review is asked for on its row, and always reads the whole pull request; a focus (changes since the last review, security, tests) is optional. Your own Claude's findings stay private until you post them.
+- **Summary for reviewers.** One comment on the pull request, posted and updated only from its button, that says what was fixed, ruled out, decided and left on purpose.
+- **The bar** holds only what finishes a pull request: merge, your verdict as a reviewer, ready for review.
+- **What you approve is shown first**: a ready fix shows its code change, an option shows the change it would make, and a ruled-out finding shows the exact reply that will be posted. A change Claude makes comes back as "Changed on your machine · not pushed", to be read before you send the push.
+- **Ask Claude about this** on every decision opens chat with that decision. The decision itself stays as it is and can still be made on the desk.
+- **The list follows the brief**: each row names the next decision and how many are left, and a pull request whose request is with Claude moves to No action needed until the brief is written again.
+- **Whose pull request it is**, and what is asked of you on it, sits under the title.
 
 The record for a pull request is two files in its repo, under `.review-desk/<owner>__<repo>-<number>/` (kept out of git through the repo's local excludes):
 

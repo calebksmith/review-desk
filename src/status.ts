@@ -125,8 +125,10 @@ export interface ReadinessItem {
 }
 
 /**
- * The merge checklist, in GitHub's merge-box order and wording: reviews, checks, conflicts, base, threads.
- * A stacked PR first says what it's stacked on. Unresolved threads only show when there are some.
+ * The merge checklist, in GitHub's wording and in the order the work happens: the branch is brought up to date,
+ * conflicts are resolved, checks pass, findings and threads are settled, and approval comes last. Each step can
+ * undo the ones after it (updating the branch reruns the checks; new commits can dismiss an approval), so reading
+ * down the list is reading the path to a merge. A stacked PR first says what it's stacked on.
  */
 export function mergeReadiness(pr: PrDetail, queue: readonly PrSummary[] = [], me = ''): ReadinessItem[] {
   const items: ReadinessItem[] = [];
@@ -169,8 +171,10 @@ export function mergeReadiness(pr: PrDetail, queue: readonly PrSummary[] = [], m
   else items.push({ key: 'base', tone: 'ok', text: `Up to date with ${pr.baseRef}` });
 
   if (pr.unresolvedThreads) items.push({ key: 'threads', tone: 'warn', text: plural(pr.unresolvedThreads, 'unresolved thread'), action: 'openThreads' });
-  return items;
+  return items.sort((a, b) => STEP[a.key] - STEP[b.key]);
 }
+
+const STEP: Record<ReadinessItem['key'], number> = { stack: 0, base: 1, conflicts: 2, checks: 3, findings: 4, threads: 5, approval: 6 };
 
 const URGENCY: Record<Tone, number> = { bad: 0, run: 1, warn: 2, muted: 3, ok: 4 };
 // Within a tone, what blocks a merge outright comes first.
@@ -217,13 +221,31 @@ export function mergeBlocker(pr: PrDetail, queue: readonly PrSummary[] = []): st
   return null;
 }
 
-/** Failing checks don't block a merge; the reviewer can merge anyway once they've been told. Null when none fail. */
+/**
+ * Whether merging is yours to do from here. 'ready': nothing is left. 'anyway': GitHub would allow it, but
+ * something is still open (an optional check failing that you haven't called expected, or a P0/P1 finding), so it
+ * is offered quietly and asks first. Null: it isn't yours to merge, or GitHub would refuse.
+ */
+export function mergeStanding(pr: PrDetail, queue: readonly PrSummary[] = [], expected: readonly string[] = []): 'ready' | 'anyway' | null {
+  if (pr.state !== 'open' || pr.isDraft || mergeBlocker(pr, queue)) return null;
+  const s = prStatus({ ...pr, checks: { ...pr.checks, failed: 0 } });
+  if (s.label !== 'Ready to merge' || s.who !== 'you') return null;
+  const f = openFindings(pr);
+  const failing = pr.checkRuns.length ? failingChecks(pr, false).filter((n) => !expected.includes(n)).length : pr.checks.failed;
+  return failing || f.p0 || f.p1 ? 'anyway' : 'ready';
+}
+
+/**
+ * What a merge would leave behind, said before it happens: optional checks failing, P0/P1 findings nobody has
+ * settled, or threads still unresolved. Null when there's nothing to say. Required checks never get here: they block.
+ */
 export function mergeWarning(pr: PrDetail): string | null {
-  if (!pr.checks.failed) return null;
-  // Only optional checks get here: required ones block (mergeBlocker).
   const names = failingChecks(pr, false);
-  if (!names.length && pr.checkRuns.length) return null;
-  return names.length ? `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} failing` : `${plural(pr.checks.failed, 'check')} failing`;
+  const checks = !pr.checks.failed || (!names.length && pr.checkRuns.length) ? ''
+    : names.length ? `${names.join(', ')} ${names.length === 1 ? 'is' : 'are'} failing` : `${plural(pr.checks.failed, 'check')} failing`;
+  const f = openFindings(pr);
+  const findings = f.p0 || f.p1 ? stillOpen(f) : pr.unresolvedThreads ? `${plural(pr.unresolvedThreads, 'thread')} ${pr.unresolvedThreads === 1 ? 'is' : 'are'} unresolved` : '';
+  return [checks, findings].filter(Boolean).join(' and ') || null;
 }
 
 const FAILED = ['failure', 'timed_out', 'cancelled', 'action_required', 'stale'];

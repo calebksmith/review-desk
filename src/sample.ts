@@ -121,6 +121,22 @@ function soloSeed(): SamplePr[] {
       checkRuns: [pass('Lint', 'GitHub Actions'), pass('Prettier', 'GitHub Actions'), pass('Types', 'GitHub Actions'), pass('Tests', 'GitHub Actions', '12 of 12 passed'), pass('Vercel', 'Vercel', 'Preview ready')],
     },
     {
+      // Your own draft: agents review it before it's marked ready for people.
+      summary: { number: 62, title: 'Add a reading list page', author: 'calebksmith', url: 'https://github.com', additions: 0, deletions: 0, updatedAt: ago(18), headSha: 'a71c2d0', isDraft: true, state: 'open', labels: [], myReview: null, checks: { passed: 5, failed: 0, pending: 0, total: 5 }, mergeable: true, mergeState: 'clean', unresolvedThreads: 0 },
+      body: 'A page that lists what I’m reading, newest first.',
+      bodyHtml: '<p>A page that lists what I’m reading, newest first.</p>',
+      conversation: [],
+      headRef: 'reading-list',
+      files: [{ ...file('src/pages/reading.astro', [
+        '@@ -0,0 +1,4 @@',
+        '+---',
+        '+import { books } from "../content/books";',
+        '+---',
+        '+<ul>{books.map((b) => <li>{b.title}</li>)}</ul>',
+      ].join('\n')), status: 'added' }],
+      checkRuns: [pass('Lint', 'GitHub Actions'), pass('Prettier', 'GitHub Actions'), pass('Types', 'GitHub Actions'), pass('Tests', 'GitHub Actions', '12 of 12 passed'), pass('Vercel', 'Vercel', 'Preview ready')],
+    },
+    {
       summary: { number: 57, title: 'Fix dates on the Experience page', author: 'claude', url: 'https://github.com', additions: 0, deletions: 0, updatedAt: ago(62), headSha: 'e1f04aa', isDraft: false, state: 'open', labels: ['review-desk'], myReview: null, checks: { passed: 4, failed: 0, pending: 1, total: 5 }, mergeable: true, mergeState: 'behind', unresolvedThreads: 0 },
       body: 'Use one date format across the Experience page.',
       bodyHtml: '<p>Use one date format across the Experience page: short month and year, like <em>Jan 2023</em>.</p>',
@@ -251,7 +267,13 @@ export class SampleSource implements DataSource {
 
   async comment(pr: PrDetail, body: string): Promise<void> {
     const html = `<p>${esc(body)}</p>`;
-    this.find(pr.repo, pr.number).conversation.push({ kind: 'comment', comment: { ...say(this.me, 0, html), text: body } });
+    const p = this.find(pr.repo, pr.number);
+    p.conversation.push({ kind: 'comment', comment: { ...say(this.me, 0, html), text: body, url: `https://github.com/#issuecomment-${p.conversation.length + 1}` } });
+  }
+
+  async editComment(pr: PrDetail, url: string, body: string): Promise<void> {
+    const it = this.find(pr.repo, pr.number).conversation.find((x) => x.kind === 'comment' && x.comment.url === url);
+    if (it?.kind === 'comment') it.comment = { ...it.comment, text: body, html: `<p>${esc(body)}</p>` };
   }
 
   /** Like GitHub: no approving or requesting changes on your own PR; line comments start threads, replies join theirs. */
@@ -278,6 +300,8 @@ export class SampleSource implements DataSource {
   }
 
   async updateBranch(pr: PrDetail): Promise<void> { this.find(pr.repo, pr.number).summary.mergeState = 'clean'; }
+
+  async markReady(pr: PrDetail): Promise<void> { this.find(pr.repo, pr.number).summary.isDraft = false; }
 
   /** Adds what GitHub works out: branches, whose PR it is, the viewer's review among the others, the decision. */
   private summarize(p: SamplePr): PrSummary {

@@ -1,33 +1,50 @@
-/* Review Desk webview. Colors come from the VS Code theme; each fallback is VS Code's Light+ value. */
-:root {
+/* Review Desk webview. Colors come from the VS Code theme; each fallback is VS Code's Light Modern value.
+   Text colors are checked against every surface in every built-in theme by test/contrast.test.ts. A theme color
+   used for text is first leaned toward --ink (black in light themes, white in dark), because themes pick their
+   status colors for icons and squiggles, not for small text. Only pair a theme's foreground with its own background. */
+body {
+  --ink: #000000;
   --win: var(--vscode-editor-background, #ffffff);
   --chrome: var(--vscode-sideBar-background, #f3f3f3);
   --line: var(--vscode-panel-border, #e0e0e0);
   --line-2: color-mix(in srgb, var(--fg) 24%, var(--win));
   --fg: var(--vscode-foreground, #3b3b3b);
-  --strong: color-mix(in srgb, var(--fg) 82%, CanvasText);
-  --muted: var(--vscode-descriptionForeground, #6c6c6c);
-  --link: var(--vscode-textLink-foreground, #005fb8);
+  --strong: color-mix(in srgb, var(--fg) 82%, var(--ink));
+  --muted: color-mix(in srgb, var(--vscode-descriptionForeground, #6c6c6c) 86%, var(--ink));
+  --link: color-mix(in srgb, var(--vscode-textLink-foreground, #005fb8) 88%, var(--ink));
   --btn: var(--vscode-button-background, #005fb8);
   --btn-fg: var(--vscode-button-foreground, #ffffff);
-  --btn2: var(--vscode-button-secondaryBackground, #e5e5e5);
+  --btn-line: var(--vscode-button-border, transparent);
+  /* High contrast dark sets no secondary background: the button is its border. */
+  --btn2: var(--vscode-button-secondaryBackground, transparent);
   --btn2-fg: var(--vscode-button-secondaryForeground, #3b3b3b);
   --focus: var(--vscode-focusBorder, #005fb8);
   --input: var(--vscode-input-background, #ffffff);
   /* Waiting on you, done, and blocking. The text shades lean toward the text color so they stay readable in any theme. */
   --amber: var(--vscode-editorWarning-foreground, #bf8803);
-  --amber-text: color-mix(in srgb, var(--amber) 70%, var(--fg));
+  --amber-text: color-mix(in srgb, var(--amber) 62%, var(--ink));
   --ok: var(--vscode-testing-iconPassed, #388a34);
-  --ok-text: color-mix(in srgb, var(--ok) 80%, var(--fg));
+  --ok-text: color-mix(in srgb, var(--ok) 50%, var(--ink));
   --bad: var(--vscode-testing-iconFailed, #c72e0f);
+  --bad-text: color-mix(in srgb, var(--bad) 68%, var(--ink));
+  /* Code-style chips (branch, issue): a tint of the text color on the page, so the pair holds in any theme. */
+  --chip: color-mix(in srgb, var(--fg) 11%, var(--win));
+  --chip-fg: var(--strong);
   --merged: var(--vscode-charts-purple, #8250df);
   /* Surfaces made from the theme's own colors, so they hold in light, dark and high contrast. */
   --card: color-mix(in srgb, var(--fg) 5%, var(--win));
-  --sel: color-mix(in srgb, var(--fg) 12%, var(--chrome));
+  --sel: color-mix(in srgb, var(--fg) 9%, var(--chrome));
   --hover: color-mix(in srgb, var(--fg) 7%, transparent);
   --tint: color-mix(in srgb, var(--focus) 16%, var(--win));
   --ui: var(--vscode-font-family, system-ui, -apple-system, "Segoe UI", sans-serif);
   --mono: var(--vscode-editor-font-family, ui-monospace, "SF Mono", Menlo, monospace);
+}
+/* VS Code marks the body with the theme's kind. Dark themes lean toward white, and need less of it. */
+body.vscode-dark, body.vscode-high-contrast:not(.vscode-high-contrast-light) {
+  --ink: #ffffff;
+  --amber-text: color-mix(in srgb, var(--amber) 88%, var(--ink));
+  --ok-text: color-mix(in srgb, var(--ok) 90%, var(--ink));
+  --bad-text: color-mix(in srgb, var(--bad) 72%, var(--ink));
 }
 * { box-sizing: border-box }
 html, body { height: 100%; margin: 0; padding: 0 }
@@ -42,7 +59,7 @@ h2 { font-size: 13px; font-weight: 600; color: var(--strong) }
 b { font-weight: 600; color: var(--strong) }
 .mono, .ref, .chip, .sev { font-family: var(--mono) }
 .mu { color: var(--muted) }
-.ok { color: var(--ok-text) } .bad { color: var(--bad) } .warn { color: var(--amber-text) } .need { color: var(--amber-text) }
+.ok { color: var(--ok-text) } .bad { color: var(--bad-text) } .warn { color: var(--amber-text) } .need { color: var(--amber-text) }
 .grow { flex: 1 1 0 }
 
 .ico { width: 14px; height: 14px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
@@ -55,9 +72,8 @@ b { font-weight: 600; color: var(--strong) }
 @keyframes spin { to { transform: rotate(360deg) } }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none } .tw { transition: none } }
 
-/* Layout: the list and the brief scroll on their own; the bar stays at the bottom of the brief. */
+/* Layout: one pull request fills the panel (the sidebar is the list); the bar stays at the bottom. */
 .rd { height: 100%; display: flex; overflow: hidden }
-.list { flex: 0 0 320px; min-width: 0; overflow-y: auto; background: var(--chrome); border-right: 1px solid var(--line); padding: 16px 10px; display: flex; flex-direction: column; gap: 12px }
 .pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
 .scroll { flex: 1 1 0; min-height: 0; overflow-y: auto }
 .pad { max-width: 1160px; margin: 0 auto; padding: 24px 32px 56px; display: flex; flex-direction: column; gap: 20px }
@@ -69,37 +85,22 @@ b { font-weight: 600; color: var(--strong) }
 .none { padding: 4px 8px 8px; font-size: 12px }
 .err { margin: 16px 32px 0; padding: 10px 12px; border: 1px solid var(--bad); border-radius: 6px; display: flex; gap: 12px; align-items: center; justify-content: space-between }
 
-/* The list */
-.lhead { padding: 0 8px; display: flex; gap: 8px; align-items: center }
-.brand { flex: 1 1 0; min-width: 0; font-size: 15px; font-weight: 600; color: var(--strong); white-space: nowrap }
-.ctl { position: relative; flex: 0 0 auto; display: inline-flex; gap: 6px; align-items: center; border: 1px solid var(--line-2); border-radius: 6px; padding: 4px 8px; font-size: 12px; cursor: pointer }
-.ctl .ico { width: 12px; height: 12px }
-.ctl:hover, .row:hover, .sh:hover, .ih:hover, .opt:hover, .ri:hover, .bt:hover { background: var(--hover) }
-.ctl:focus-within { outline: 2px solid var(--focus); outline-offset: 1px }
-.ctl select, .pick select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
-.scope { margin: -6px 8px 0; font-size: 12px; color: var(--muted) }
-.scope:hover { color: var(--link) }
-.sec { display: flex; flex-direction: column; gap: 2px }
-.sh { width: 100%; border-radius: 6px; padding: 6px 8px; display: flex; gap: 8px; align-items: center; font-size: 12px }
-.sn { font-weight: 600; color: var(--strong) }
-.sc { color: var(--muted) }
-.sh .need { font-weight: 600 }
-.row { width: 100%; border-radius: 6px; padding: 8px; display: flex; gap: 10px; align-items: flex-start }
-.row.on { background: var(--sel) }
-.lead { flex: 0 0 16px; margin-top: 2px; display: flex }
-.lead .oct { width: 16px; height: 16px }
-.lead.open { color: var(--ok) } .lead.draft { color: var(--muted) } .lead.merged { color: var(--merged) }
-.rt { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 2px }
-.t { color: var(--strong) } .t.b { font-weight: 600 }
-.ask { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.meta { display: flex; gap: 6px; align-items: center; font-size: 12px; color: var(--muted) }
+/* How it works: three numbered steps and one button */
+.intro { max-width: 640px; margin: 0 auto; padding-top: 56px }
+.intro header { display: flex; flex-direction: column; gap: 6px }
+.steps { list-style: none; counter-reset: step; margin: 0; padding: 0; border-bottom: 1px solid var(--line) }
+.steps li { counter-increment: step; position: relative; border-top: 1px solid var(--line); padding: 14px 0 14px 40px; display: flex; flex-direction: column; gap: 2px }
+.steps li::before { content: counter(step); position: absolute; left: 0; top: 14px; width: 24px; height: 24px; border: 1px solid var(--line-2); border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: var(--strong) }
+
+.ih:hover, .opt:hover, .ri:hover, .bt:hover { background: var(--hover) }
+.pick select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
 .ref { flex: 0 0 auto; font-size: 11px }
-.m { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.mark { flex: 0 0 14px; display: flex }
-.mark.bad { color: var(--bad) } .mark.warn { color: var(--amber) } .mark.ok { color: var(--ok) }
 
 /* The brief */
 .ph { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; justify-content: space-between }
+.pt { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 6px }
+.role { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; color: var(--muted) }
+.role span + span::before, .role b + span::before { content: "·"; margin-right: 10px }
 h1 { font-size: 20px; font-weight: 600; line-height: 1.25; letter-spacing: -.01em; color: var(--strong) }
 .pmeta { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; color: var(--muted) }
 .lnk { color: var(--link); display: inline-flex; gap: 6px; align-items: center; font-size: 12px }
@@ -114,7 +115,7 @@ h1 { font-size: 20px; font-weight: 600; line-height: 1.25; letter-spacing: -.01e
 .item.flash { box-shadow: inset 0 0 0 2px var(--focus) }
 .ih { width: 100%; padding: 10px 12px; display: flex; gap: 10px; align-items: center }
 .st { flex: 0 0 14px; display: flex; align-items: center; justify-content: center; color: var(--muted) }
-.st.ok { color: var(--ok) } .st.bad { color: var(--bad) } .st.warn { color: var(--amber) }
+.st.ok { color: var(--ok-text) } .st.bad { color: var(--bad-text) } .st.warn { color: var(--amber-text) }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber) }
 .dot.quiet { background: var(--line-2) }
 .it { flex: 1 1 0; min-width: 0 } .it.b { font-weight: 600; color: var(--strong) }
@@ -145,17 +146,90 @@ textarea { width: 100%; min-height: 56px; resize: vertical; line-height: 1.5; ba
 .hact { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center }
 .hint { font-size: 12px; color: var(--muted) }
 .btn { color: var(--btn2-fg); background: var(--btn2); border: 1px solid var(--line-2); border-radius: 4px; padding: 4px 12px; text-align: center }
-.btn.primary { color: var(--btn-fg); background: var(--btn); border-color: transparent; font-weight: 600; padding: 7px 16px; min-height: 34px }
+.btn.primary { color: var(--btn-fg); background: var(--btn); border-color: var(--btn-line); font-weight: 600; padding: 7px 16px; min-height: 34px }
 .btn:disabled { opacity: .45 }
 .btn.pick { position: relative; min-height: 34px; padding: 7px 10px; display: inline-flex; gap: 6px; align-items: center }
 
-/* A PR with no brief */
-.card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 24px; display: flex; flex-direction: column; gap: 8px }
-.lbl { font-size: 12px; font-weight: 600; color: var(--muted) }
-.lbl.need { color: var(--amber-text) }
-.card h2 { font-size: 17px; line-height: 1.3 }
-.conds { margin-top: 10px; border-bottom: 1px solid var(--line) }
-.cond { border-top: 1px solid var(--line); padding: 10px 4px; display: flex; gap: 10px; align-items: center; color: var(--strong) }
+/* What you approve, shown before you approve it: the code change and the words that will be posted */
+.more.sub { margin: 2px 0 6px 38px; font-size: 12px }
+.sub { margin: 0 0 8px 38px }
+.shown { display: flex; flex-direction: column; gap: 6px }
+.sl { font-size: 12px; font-weight: 600; color: var(--strong) }
+.diff { border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; background: var(--win); font-family: var(--mono); font-size: 12px; line-height: 20px }
+.diff + .diff { margin-top: 8px }
+.dpath { padding: 4px 10px; border-bottom: 1px solid var(--line); color: var(--muted) }
+.dl { display: flex; min-width: max-content }
+.dl.add { background: var(--vscode-diffEditor-insertedLineBackground, rgba(155, 185, 85, .2)) }
+.dl.del { background: var(--vscode-diffEditor-removedLineBackground, rgba(255, 0, 0, .12)) }
+.dn { flex: 0 0 40px; padding-right: 8px; text-align: right; color: var(--muted); user-select: none }
+.dm { flex: 0 0 14px; color: var(--muted); user-select: none }
+.dt { white-space: pre; padding-right: 12px }
+.quote { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--win) }
+.foot { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: center; justify-content: space-between }
+.askrow { display: inline-flex; gap: 8px; align-items: center; font-size: 12px }
+.chat { flex: 0 0 auto; display: flex; color: var(--muted) }
+.chat .oct { width: 12px; height: 12px }
+
+/* Not analyzed yet: what's fine in one line, then one list of what's still open, with its button on the list */
+.fine { display: flex; gap: 10px; align-items: flex-start; padding: 0 12px; font-size: 12px; color: var(--muted) }
+.fine .st { margin-top: 3px }
+.dh.sec { margin-top: 18px }
+.or + .or, .or + .of, .fl + .of { border-top: 1px solid var(--line) }
+.orh { padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center }
+.ort { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column }
+.ort span { font-size: 12px; color: var(--muted) }
+.ort span span { font-size: inherit }
+.ort .warn { color: var(--amber-text) }
+.ora { flex: 0 0 auto; display: inline-flex; flex-wrap: wrap; gap: 6px 10px; align-items: center }
+.or.settled .ort b { font-weight: 400; color: var(--muted) }
+.ck { flex: 0 0 14px; width: 14px; height: 14px; margin: 0; accent-color: var(--btn); cursor: pointer }
+.of { padding: 10px 12px; background: var(--card); display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between }
+.of .hint { flex: 1 1 240px }
+.btn.sm { padding: 2px 10px; font-size: 12px; display: inline-flex; gap: 4px; align-items: center }
+.btn.sm .tw { color: inherit }
+.btn.sm .ico { width: 12px; height: 12px }
+.btn.pick.sm { min-height: 0; padding: 2px 8px }
+/* What's inside a row: the threads, the comments, your agent's private findings */
+.fl { border-top: 1px solid var(--line); padding: 4px 12px 8px 36px; display: flex; flex-direction: column }
+.fi { padding: 6px 0; display: flex; gap: 10px; align-items: baseline }
+.fi + .fi { border-top: 1px solid var(--line) }
+.fit { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
+.fit .mono { font-size: 12px; color: var(--muted) }
+.fi > .mu { flex: 0 0 auto; font-size: 12px }
+.fi .lnk, .fi .btn { flex: 0 0 auto }
+.fl .of { margin: 8px 0 0; padding: 8px 0 0; background: transparent }
+.sev.bad { color: var(--bad-text); border-color: currentColor } .sev.warn { color: var(--amber-text); border-color: currentColor }
+.sev.none { border-color: transparent; min-width: 26px }
+.fi .sev { flex: 0 0 auto }
+.quote.pre { white-space: pre-wrap; font-size: 12px; margin: 6px 0 }
+.backl { align-self: flex-start; color: var(--muted) }
+.backl:hover { color: var(--link) }
+.rcl { flex: 0 0 auto }
+.rc { flex: 1 1 260px; min-height: 34px }
+
+/* Home: every pull request, grouped by what it needs */
+.home { gap: 16px }
+.hc { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center }
+.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 4px; overflow: hidden }
+.sg { padding: 2px 12px; font-size: 12px; color: var(--muted) }
+.sg + .sg { border-left: 1px solid var(--line-2) }
+.sg.on { background: var(--sel); color: var(--strong); font-weight: 600 }
+.sg:hover, .hr:hover, .hgb:hover { background: var(--hover) }
+.hgrp { display: flex; flex-direction: column; gap: 6px }
+.hg { display: flex; gap: 12px; align-items: center; justify-content: space-between }
+.hgb { border-radius: 4px; padding: 4px 8px 4px 2px; display: inline-flex; gap: 8px; align-items: center }
+.hgb .mu { font-size: 12px }
+.hr { width: 100%; padding: 10px 12px; display: flex; gap: 12px; align-items: center }
+.hr + .hr { border-top: 1px solid var(--line) }
+.hi { flex: 0 0 14px; display: flex; color: var(--ok-text) }
+.hi.bad { color: var(--bad-text) } .hi.warn { color: var(--amber-text) } .hi.mu { color: var(--muted) } .hi.merged { color: var(--merged) }
+.ht { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
+.ht b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.hs { display: flex; flex-wrap: wrap; gap: 0 8px; font-size: 12px; color: var(--muted) }
+.hs span + span::before { content: "·"; margin-right: 8px; color: var(--muted) }
+.hs .mono { font-size: 11px }
+.hu { flex: 0 0 auto; font-size: 12px; color: var(--muted) }
+.notice { border: 1px solid var(--line-2); border-radius: 6px; padding: 8px 12px; display: flex; gap: 12px; align-items: baseline; justify-content: space-between }
 
 /* About this pull request */
 .about dl { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 12px 0; display: flex; flex-direction: column; gap: 8px }
@@ -163,7 +237,7 @@ textarea { width: 100%; min-height: 56px; resize: vertical; line-height: 1.5; ba
 .fact dt { flex: 0 0 68px; font-size: 12px; color: var(--muted) }
 .fact dd { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: baseline }
 .av { width: 18px; height: 18px; border-radius: 50%; background: var(--line-2); color: var(--strong); font-size: 10px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center }
-.chip { font-size: 12px; color: var(--strong); background: var(--btn2); border-radius: 4px; padding: 0 6px }
+.chip { font-size: 12px; color: var(--chip-fg); background: var(--chip); border-radius: 4px; padding: 0 6px }
 .chip.copy { display: inline-flex; gap: 6px; align-items: center }
 .chip.copy .ico { width: 12px; height: 12px; color: var(--muted) }
 .chip.copy:hover { background: var(--sel) }
@@ -193,5 +267,4 @@ textarea { width: 100%; min-height: 56px; resize: vertical; line-height: 1.5; ba
 
 /* Narrower panels: About drops under the brief; the bar's note moves into the opened request. */
 @media (max-width: 1199px) { .about { max-width: none } .barnote { visibility: hidden } .reqnote { display: block } }
-@media (max-width: 900px) { .list { flex-basis: 264px } .pad { padding-left: 20px; padding-right: 20px } .bar { padding-left: 20px; padding-right: 20px } }
-@media (max-width: 640px) { .rd { flex-direction: column } .list { flex: 0 0 auto; max-height: 38vh; border-right: 0; border-bottom: 1px solid var(--line) } }
+@media (max-width: 900px) { .pad { padding-left: 20px; padding-right: 20px } .bar { padding-left: 20px; padding-right: 20px } }

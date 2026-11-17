@@ -32,7 +32,9 @@ export class SharedSource implements DataSource {
   approve(pr: PrDetail): Promise<void> { return this.inner.approve(pr); }
   merge(pr: PrDetail, method: MergeMethod): Promise<void> { return this.inner.merge(pr, method); }
   updateBranch(pr: PrDetail): Promise<void> { return this.inner.updateBranch(pr); }
+  markReady(pr: PrDetail): Promise<void> { return this.inner.markReady(pr); }
   comment(pr: PrDetail, body: string): Promise<void> { return this.inner.comment(pr, body); }
+  editComment(pr: PrDetail, url: string, body: string): Promise<void> { return this.inner.editComment(pr, url, body); }
   submitReview(pr: PrDetail, event: ReviewEvent, body: string, drafts: Draft[]): Promise<Sent> { return this.inner.submitReview(pr, event, body, drafts); }
   commentNow(pr: PrDetail, draft: Draft): Promise<Sent> { return this.inner.commentNow(pr, draft); }
   resolveThread(pr: PrDetail, threadId: string): Promise<void> { return this.inner.resolveThread(pr, threadId); }

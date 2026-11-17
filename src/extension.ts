@@ -11,9 +11,9 @@ import { EVERYTHING, scopeLabel, type Scope } from './scope';
 import { budgetLow, due, dueOnReturn, QUEUE_EVERY, STALE_ON_RETURN } from './refresh';
 import { SampleSource } from './sample';
 import { SharedSource } from './shared';
-import { needsYou, queueGroups, repoGroups, type QueueGroup, type RepoGroup } from './sidebar';
+import { milestoneGroups, needsYou, NO_DESK, prRow, queueGroups, repoGroups, type Desk, type GroupBy, type QueueGroup } from './sidebar';
 import { parentOf } from './stacks';
-import { bulkMergeable, prStatus, type Tone } from './status';
+import { bulkMergeable, type Tone } from './status';
 import type { DataSource } from './source';
 
 const SCOPES = ['repo'];
@@ -25,12 +25,14 @@ let tree: QueueTree;
 let treeView: vscode.TreeView<vscode.TreeItem> | undefined;
 /** The queue opens by itself once per window, when the sidebar first shows; closing it after that sticks. */
 let autoOpened = false;
+const GROUP_BY = 'groupBy';
 
 export function activate(context: vscode.ExtensionContext): void {
   lastContext = context;
   tree = new QueueTree();
   const view = vscode.window.createTreeView('reviewDesk.queue', { treeDataProvider: tree, showCollapseAll: false });
   tree.attach(view);
+  tree.setGroupBy(context.workspaceState.get<GroupBy>(GROUP_BY) ?? null);
   treeView = view;
   context.subscriptions.push(
     view,
@@ -50,6 +52,23 @@ export function activate(context: vscode.ExtensionContext): void {
       if (!(await ensureSource(context))) return;
       open(context);
       await controller?.handle({ type: 'mergeDependabot' });
+    }),
+    command('reviewDesk.groupBy', async () => {
+      const now = tree.groupBy;
+      const options: { label: string; by: GroupBy; description?: string }[] = [
+        { label: 'What to do next', by: 'priority' },
+        { label: 'Repository', by: 'repo' },
+        { label: 'Milestone', by: 'milestone' },
+      ];
+      const pick = await vscode.window.showQuickPick(options.map((o) => ({ ...o, description: o.by === now ? 'Grouped this way now' : undefined })), { title: 'Group pull requests by', placeHolder: 'Pick one' });
+      if (!pick) return;
+      await context.workspaceState.update(GROUP_BY, pick.by);
+      tree.setGroupBy(pick.by);
+    }),
+    command('reviewDesk.howItWorks', async () => {
+      if (!(await ensureSource(context))) return;
+      open(context);
+      await controller?.handle({ type: 'showIntro' });
     }),
     command('reviewDesk.refresh', async () => {
       await tree.refresh();
@@ -285,7 +304,8 @@ function open(context: vscode.ExtensionContext, key?: string): void {
       if (msg.type !== 'state') return;
       const st = msg.state;
       // Whatever the panel learns about the queue (after a refresh, approve or merge) updates the sidebar too.
-      if (!st.loading) tree.setQueue(st.queue);
+      // Decisions waiting and requests with the agent show on the sidebar's rows, so they travel with the queue.
+      if (!st.loading) tree.setQueue(st.queue, { outlook: st.outlook, working: st.working });
       // The tab says what's open, like any editor tab; the sidebar marks the open PR.
       if (panel) panel.title = 'Review Desk';
       if (st.view === 'pr' && st.pr) tree.reveal(prKey(st.pr));
@@ -329,7 +349,9 @@ function open(context: vscode.ExtensionContext, key?: string): void {
       return { brief: vscode.Uri.joinPath(root, briefPath(repo, number)).fsPath, request: file.fsPath };
     },
   };
-  const store = { get: <T>(key: string) => context.workspaceState.get<T>(key), set: (key: string, value: unknown) => context.workspaceState.update(key, value) };
+  // Most of what's remembered belongs to this workspace; "global:" keys (has the intro been seen) belong to the editor.
+  const memory = (key: string) => (key.startsWith('global:') ? context.globalState : context.workspaceState);
+  const store = { get: <T>(key: string) => memory(key).get<T>(key), set: (key: string, value: unknown) => memory(key).update(key, value) };
   const actions = vscode.workspace.getConfiguration('reviewDesk').get<CommentAction[]>('commentActions') ?? [];
   const c = new Controller(source, store, host, label(), actions.filter((a) => a && typeof a.label === 'string' && typeof a.comment === 'string'), blockerLabels());
   controller = c;
@@ -354,43 +376,40 @@ const TONE: Record<Tone, { icon: string; color?: string }> = {
   muted: { icon: 'git-pull-request' },
 };
 
-/** A repo, when the sidebar covers several: its PRs grouped as usual inside, with how many are your turn. */
-class RepoItem extends vscode.TreeItem {
-  constructor(readonly repo: RepoGroup) {
-    super(repo.repo, vscode.TreeItemCollapsibleState.Expanded);
-    this.id = `repo:${repo.repo}`;
-    this.iconPath = new vscode.ThemeIcon('repo');
-    const total = repo.groups.reduce((n, g) => n + g.prs.length, 0);
-    this.description = repo.yourTurn ? `${repo.yourTurn} your turn` : String(total);
-    this.tooltip = `${repo.repo}: ${total} pull request${total === 1 ? '' : 's'}${repo.yourTurn ? `, ${repo.yourTurn} your turn` : ''}`;
+/** A repo or a milestone, when the sidebar groups by one: its PRs grouped as usual inside, with how many are your turn. */
+class SectionItem extends vscode.TreeItem {
+  constructor(readonly key: string, label: string, icon: string, readonly groups: QueueGroup[], yourTurn: number) {
+    super(label, vscode.TreeItemCollapsibleState.Expanded);
+    this.id = key;
+    this.iconPath = new vscode.ThemeIcon(icon);
+    const total = groups.reduce((n, g) => n + g.prs.length, 0);
+    this.description = yourTurn ? `${yourTurn} your turn` : String(total);
+    this.tooltip = `${label}: ${total} pull request${total === 1 ? '' : 's'}${yourTurn ? `, ${yourTurn} your turn` : ''}`;
   }
 }
 
 class GroupItem extends vscode.TreeItem {
-  /** `repo` is set when the group sits inside a repo (several repos in view). */
-  constructor(readonly group: QueueGroup, readonly repo?: string) {
+  /** `section` is set when the group sits inside a repo or a milestone. */
+  constructor(readonly group: QueueGroup, readonly section?: string) {
     super(group.label, group.bucket === 'merged' ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.Expanded);
     this.description = String(group.prs.length);
-    this.id = repo ? `group:${repo}:${group.bucket}` : `group:${group.bucket}`;
+    this.id = section ? `group:${section}:${group.bucket}` : `group:${group.bucket}`;
     // "Needs you" offers the one-click Dependabot merge when any update qualifies.
-    this.contextValue = group.bucket === 'needs' && bulkMergeable(group.prs).length ? 'group-bulk' : 'group';
+    this.contextValue = group.bucket === 'deps' && bulkMergeable(group.prs).length ? 'group-bulk' : 'group';
   }
 }
 
+/** One PR. This is the only list of them, so the row says what's wrong or waiting (prRow), not just that it exists. */
 class PrItem extends vscode.TreeItem {
-  constructor(readonly pr: PrSummary, queue: readonly PrSummary[] = []) {
-    // The number leads, as in the queue: "#102 Add the login API".
-    super(`#${pr.number} ${pr.title}`, vscode.TreeItemCollapsibleState.None);
-    const status = prStatus(pr);
+  constructor(readonly pr: PrSummary, queue: readonly PrSummary[] = [], desk: Desk = NO_DESK, showRepo = false) {
+    const row = prRow(pr, queue, desk, showRepo);
+    super(row.label, vscode.TreeItemCollapsibleState.None);
     this.id = `pr:${prKey(pr)}`;
-    // Say the status only when it adds to the group's name ("Needs you" already means needs your review).
-    const parent = parentOf(pr, queue);
-    // With several repos in view, a number alone is ambiguous: say which repo.
-    // With several repos the PR sits under its repo, so the row doesn't repeat it.
-    this.description = [parent ? `on #${parent.number}` : '', status.quiet ? '' : status.label].filter(Boolean).join(' · ');
-    this.tooltip = new vscode.MarkdownString(`**${pr.repo}#${pr.number} ${pr.title}**\n\n${status.label} · by ${pr.author} · +${pr.additions} −${pr.deletions}`);
-    const t = TONE[status.tone];
-    this.iconPath = pr.state === 'merged' ? new vscode.ThemeIcon('git-merge') : new vscode.ThemeIcon(t.icon, t.color ? new vscode.ThemeColor(t.color) : undefined);
+    this.description = row.description;
+    this.tooltip = row.tooltip;
+    const t = TONE[row.tone];
+    const icon = row.state === 'merged' ? 'git-merge' : row.state === 'draft' ? 'git-pull-request-draft' : t.icon;
+    this.iconPath = new vscode.ThemeIcon(icon, row.state === 'open' && t.color ? new vscode.ThemeColor(t.color) : undefined);
     this.contextValue = 'pr';
     this.command = { command: 'reviewDesk.openPr', title: 'Open', arguments: [prKey(pr)] };
   }
@@ -402,32 +421,50 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
   readonly onDidChangeTreeData = this.changed.event;
   private view: vscode.TreeView<vscode.TreeItem> | undefined;
   private queue: PrSummary[] | null = null;
+  private desk: Desk = NO_DESK;
+  /** Null until chosen: by repo when several are in view, otherwise by what to do next. */
+  private by: GroupBy | null = null;
   private message: string | null = null;
   private loadedAt = 0;
 
   attach(view: vscode.TreeView<vscode.TreeItem>): void { this.view = view; }
 
+  get groupBy(): GroupBy { return this.by ?? (this.multi() ? 'repo' : 'priority'); }
+  setGroupBy(by: GroupBy | null): void { this.by = by; this.render(); }
+
   /** Marks the PR open in the panel, without taking focus from it. */
   reveal(key: string): void {
     const pr = this.queue?.find((p) => prKey(p) === key);
     if (!pr || !this.view?.visible) return;
-    void this.view.reveal(new PrItem(pr, this.queue ?? []), { select: true, focus: false, expand: true }).then(undefined, () => {});
+    void this.view.reveal(this.prItem(pr), { select: true, focus: false, expand: true }).then(undefined, () => {});
   }
+
+  /** The repos or milestones the PRs sit under; null when they're only grouped by what to do next. */
+  private sections(): SectionItem[] | null {
+    const queue = this.queue ?? [];
+    if (this.groupBy === 'repo' && this.multi()) return repoGroups(queue, blockerLabels()).map((r) => new SectionItem(`repo:${r.repo}`, r.repo, 'repo', r.groups, r.yourTurn));
+    if (this.groupBy === 'milestone') return milestoneGroups(queue, blockerLabels()).map((m) => new SectionItem(`ms:${m.title}`, m.title, 'milestone', m.groups, m.yourTurn));
+    return null;
+  }
+
+  /** With several repos in view and no repo heading above it, the row says which repo. */
+  private prItem(pr: PrSummary): PrItem { return new PrItem(pr, this.queue ?? [], this.desk, this.multi() && this.groupBy !== 'repo'); }
 
   getParent(item: vscode.TreeItem): vscode.TreeItem | undefined {
     if (!this.queue) return undefined;
-    const multi = this.multi();
-    if (item instanceof GroupItem) {
-      const r = multi && item.repo ? repoGroups(this.queue, blockerLabels()).find((x) => x.repo === item.repo) : undefined;
-      return r ? new RepoItem(r) : undefined;
-    }
+    const sections = this.sections();
+    if (item instanceof GroupItem) return sections?.find((s) => s.key === item.section);
     if (!(item instanceof PrItem)) return undefined;
-    const prs = multi ? this.queue.filter((p) => p.repo === item.pr.repo) : this.queue;
-    const group = queueGroups(prs, blockerLabels()).find((g) => g.prs.some((p) => prKey(p) === prKey(item.pr)));
-    return group ? new GroupItem(group, multi ? item.pr.repo : undefined) : undefined;
+    const has = (g: QueueGroup) => g.prs.some((p) => prKey(p) === prKey(item.pr));
+    if (sections) {
+      for (const s of sections) { const g = s.groups.find(has); if (g) return new GroupItem(g, s.key); }
+      return undefined;
+    }
+    const group = queueGroups(this.queue, blockerLabels()).find(has);
+    return group ? new GroupItem(group) : undefined;
   }
 
-  /** The sidebar covers more than one repo, so it groups by repo first. */
+  /** The sidebar covers more than one repo. */
   private multi(): boolean { return new Set((this.queue ?? []).map((p) => p.repo)).size > 1; }
 
   /** Switches to a source (or none: then the welcome view offers sign-in) and loads it. */
@@ -461,8 +498,9 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
   /** How long ago the sidebar's queue loaded. */
   age(now: number): number { return now - this.loadedAt; }
 
-  setQueue(queue: PrSummary[]): void {
+  setQueue(queue: PrSummary[], desk?: Desk): void {
     this.queue = queue;
+    if (desk) this.desk = desk;
     this.message = null;
     this.loadedAt = Date.now();
     this.render();
@@ -482,10 +520,10 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
   getChildren(item?: vscode.TreeItem): vscode.TreeItem[] {
     if (!source) return [];
     if (!this.queue) return item ? [] : [Object.assign(new vscode.TreeItem('Loading pull requests…'), { iconPath: new vscode.ThemeIcon('loading~spin') })];
-    if (item instanceof GroupItem) return item.group.prs.map((p) => new PrItem(p, this.queue ?? []));
-    if (item instanceof RepoItem) return item.repo.groups.map((g) => new GroupItem(g, item.repo.repo));
+    if (item instanceof GroupItem) return item.group.prs.map((p) => this.prItem(p));
+    if (item instanceof SectionItem) return item.groups.map((g) => new GroupItem(g, item.key));
     if (item) return [];
-    return this.multi() ? repoGroups(this.queue, blockerLabels()).map((r) => new RepoItem(r)) : queueGroups(this.queue, blockerLabels()).map((g) => new GroupItem(g));
+    return this.sections() ?? queueGroups(this.queue, blockerLabels()).map((g) => new GroupItem(g));
   }
 }
 

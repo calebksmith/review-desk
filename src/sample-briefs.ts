@@ -10,7 +10,8 @@ const BRIEFS: Record<string, unknown> = {
         title: 'The error handler still logs the access token',
         why: 'Anyone who can read the logs could open a customer’s access link.',
         options: [
-          { id: 'redact', title: 'Redact the path in the error handler too', detail: 'About 3 lines. It also makes the failing Tests check pass.', recommended: true },
+          { id: 'redact', title: 'Redact the path in the error handler too', detail: 'One line. It also makes the failing Tests check pass.', recommended: true,
+            changes: [{ path: 'src/lib/track.ts', patch: ['@@ -60,3 +60,3 @@ export const handlers = {', '   onError(err, req) {', '-    log.error(`error ${req.path} 500 company=${co}`)', '+    log.error(`error ${redact(req.path)} 500 company=${co}`)', '   }'].join('\n') }] },
           { id: 'no-path', title: 'Stop logging the path in the error handler', detail: 'Nothing sensitive is logged, but errors are harder to trace.' },
           { id: 'leave', title: 'Leave it and remove the new test', detail: 'No code change. The token stays in the logs.' },
         ],
@@ -32,7 +33,8 @@ const BRIEFS: Record<string, unknown> = {
     ],
     handled: [
       {
-        id: 'no-company', kind: 'fix', title: 'Opens with no company are left out of the count', outcome: 'Fix ready · 2 lines',
+        id: 'no-company', kind: 'fix', title: 'Opens with no company are left out of the count', outcome: 'Fix ready · 1 line',
+        changes: [{ path: 'src/lib/analytics.ts', patch: ['@@ -17,3 +17,3 @@ import { groupBy } from "./util"', ' export function countByCompany(opens: Open[]) {', '-  return groupBy(opens, (o) => `${o.day}|${o.company}`)', "+  return groupBy(opens, (o) => `${o.day}|${o.company || 'Unknown'}`)", ' }'].join('\n') }],
         evidence: [
           { who: 'Codex', text: 'found that the count skips an open when its link has no company.' },
           { who: 'Claude', text: 'confirmed it in src/lib/analytics.ts line 18.' },
@@ -44,8 +46,8 @@ const BRIEFS: Record<string, unknown> = {
         evidence: [
           { who: 'Codex', text: 'said the day and the company are joined into one key that could collide.' },
           { who: 'Claude', text: 'showed it cannot happen. The key joins them with “|”, which a company name cannot contain, in src/lib/analytics.ts line 19.' },
-          { who: 'The reply', text: 'reads: “The key uses ‘|’ as the separator, and company names can’t contain it, so two companies can’t share a row.”' },
         ],
+        reply: 'The key uses “|” as the separator, and company names can’t contain it, so two companies can’t share a row.',
       },
     ],
   },
@@ -70,8 +72,8 @@ const BRIEFS: Record<string, unknown> = {
         evidence: [
           { who: 'Codex', text: 'said the new trophy icon has no use.' },
           { who: 'Claude', text: 'showed it is used. The Movement medal names it in src/content/medals.ts line 2.' },
-          { who: 'The reply', text: 'reads: “The Movement medal uses it, in medals.ts line 2.”' },
         ],
+        reply: 'The Movement medal uses it, in medals.ts line 2.',
       },
     ],
   },
