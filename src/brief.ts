@@ -68,14 +68,21 @@ export function parseBrief(raw: unknown, at: { repo: string; number: number }): 
       if (!p || !t || id === OTHER || id === DISMISS || ids.has(id)) continue;
       ids.add(id);
       const diff = changes(p.changes);
-      options.push({ id, title: t, detail: text(p.detail, 300), ...(diff ? { changes: diff } : {}), ...(p.recommended === true ? { recommended: true } : {}) });
+      options.push({ id, title: t, detail: text(p.detail, 300), ...(diff ? { changes: diff } : {}), ...(p.recommended === true ? { recommended: true } : {}), ...(p.lean === true ? { lean: true } : {}) });
     }
     // A decision with nothing to choose between isn't one the developer can act on here.
     if (options.length < 2) continue;
     const kind = KINDS.includes(o.kind as DecisionKind) ? (o.kind as DecisionKind) : 'defect';
-    // The agents can't judge product or design questions, so a recommendation there is dropped; elsewhere only one stands.
-    let recommended = false;
-    const clean = options.map((p) => { const keep = !!p.recommended && !recommended && kind !== 'product' && kind !== 'design'; recommended ||= keep; const { recommended: _r, ...rest } = p; return keep ? { ...rest, recommended: true } : rest; });
+    // A product or design question is the developer's to answer: the agent may say which way it leans, and a
+    // recommendation there is read as a lean. Elsewhere one recommendation stands, and it is chosen unless changed.
+    const judged = kind !== 'product' && kind !== 'design';
+    let marked = false;
+    const clean = options.map((p) => {
+      const { recommended: rec, lean, ...rest } = p;
+      const keep = !marked && (judged ? !!rec : !!rec || !!lean);
+      marked ||= keep;
+      return keep ? { ...rest, ...(judged ? { recommended: true } : { lean: true }) } : rest;
+    });
     const sev = typeof o.severity === 'number' && o.severity >= 0 && o.severity <= 3 ? Math.round(o.severity) : null;
     decisions.push({ id: fresh(o.id, `d${i + 1}`), kind, title, why: text(o.why), severity: sev, source: text(o.source, 120), options: clean, evidence: lines(o.evidence), ref: text(o.ref, 200) || null, ...(text(o.again, 60) ? { again: text(o.again, 60) } : {}) });
   }
@@ -89,40 +96,62 @@ export function parseBrief(raw: unknown, at: { repo: string; number: number }): 
     const status = STATUSES.includes(o.status as HandledStatus) ? (o.status as HandledStatus) : 'ready';
     const diff = changes(o.changes);
     const reply = text(o.reply, 2000);
-    handled.push({ id: fresh(o.id, `h${i + 1}`), kind, title, outcome: text(o.outcome, 80) || (kind === 'fix' ? 'Fix ready' : 'Ruled out · reply drafted'), evidence: lines(o.evidence), status, ...(diff ? { changes: diff } : {}), ...(reply ? { reply } : {}), ...(text(o.again, 60) ? { again: text(o.again, 60) } : {}) });
+    handled.push({ id: fresh(o.id, `h${i + 1}`), kind, title, outcome: text(o.outcome, 80) || (kind === 'fix' ? 'Fix ready' : 'Ruled out · reply drafted'), evidence: lines(o.evidence), status, ...(diff ? { changes: diff } : {}), ...(reply ? { reply } : {}), ...(text(o.again, 60) ? { again: text(o.again, 60) } : {}), ...(text(o.caution, 200) ? { caution: text(o.caution, 200) } : {}) });
   }
 
   if (!decisions.length && !handled.length) return null;
   const when = text(b.updatedAt, 40);
-  return { repo: at.repo, number: at.number, headSha: text(b.headSha, 64), updatedAt: Number.isNaN(Date.parse(when)) ? new Date(0).toISOString() : when, summary: text(b.summary, 300), decisions, handled };
+  return { repo: at.repo, number: at.number, headSha: text(b.headSha, 64), updatedAt: Number.isNaN(Date.parse(when)) ? new Date(0).toISOString() : when, summary: text(b.summary, 300), verdict: text(b.verdict, 140).replace(/\.$/, ''), overview: text(b.overview, 400), decisions, handled };
 }
 
-/** A decision counts as made once an option is picked; "Something else" also needs the instruction written. */
+/**
+ * The option in force on a decision: the developer's pick, or else the agent's recommendation. A recommendation
+ * stands until it's changed, so the developer only has to touch what they disagree with. Undefined on a question
+ * the agent can't answer for them (no recommendation) until they pick.
+ */
+export const pickOf = (d: BriefDecision, c: Choices): string | undefined => c.picks[d.id] ?? d.options.find((o) => o.recommended)?.id;
+
+/** The developer chose this themselves (as against leaving the recommendation in place). */
+export const byYou = (d: BriefDecision, c: Choices): boolean => !!c.picks[d.id] && decided(d, c);
+
+/** A decision is made once an option is in force; "Something else" also needs the instruction written. */
 export function decided(d: BriefDecision, c: Choices): boolean {
-  const pick = c.picks[d.id];
+  const pick = pickOf(d, c);
   if (!pick) return false;
   return pick === OTHER ? !!c.notes[d.id]?.trim() : pick === DISMISS || d.options.some((o) => o.id === pick);
 }
 
-/** What the developer chose on a decision, in words; null until they have. */
+/** What is in force on a decision, in words; null while it's still open. */
 export function chosen(d: BriefDecision, c: Choices): string | null {
   if (!decided(d, c)) return null;
-  const pick = c.picks[d.id]!;
+  const pick = pickOf(d, c)!;
   return pick === OTHER ? c.notes[d.id]!.trim() : pick === DISMISS ? NOT_A_PROBLEM : d.options.find((o) => o.id === pick)!.title;
 }
+
+/** A question only the developer can answer: the agent recommends nothing on it. */
+export const isCall = (d: BriefDecision): boolean => !d.options.some((o) => o.recommended);
 
 /** What "Not a problem" reads as once chosen. */
 export const NOT_A_PROBLEM = 'Not a problem';
 
-/** The numbers above the Decisions list: what the agents handled, what the developer decided or overruled, what's left. */
+/** What stands on the page: handled as the agents recommend, changed by the developer, and still waiting on them. */
 export function tally(b: Brief, c: Choices): { handled: number; byYou: number; needed: number } {
-  const done = b.decisions.filter((d) => decided(d, c)).length;
-  const overruled = b.handled.filter((h) => over(h, c)).length;
-  return { handled: b.handled.length - overruled, byYou: done + overruled, needed: b.decisions.length - done };
+  const done = b.decisions.filter((d) => decided(d, c));
+  const yours = done.filter((d) => byYou(d, c)).length;
+  const changed = b.handled.filter((h) => over(h, c) || ownPick(h, c)).length;
+  return { handled: b.handled.length - changed + done.length - yours, byYou: yours + changed, needed: b.decisions.length - done.length };
 }
 
 /** Only a finding the agent hasn't acted on can be overruled; once a change is made or a reply posted, it's past that. */
-const over = (h: BriefHandled, c: Choices) => h.status === 'ready' && c.overruled.includes(h.id);
+export const over = (h: BriefHandled, c: Choices) => h.status === 'ready' && c.overruled.includes(h.id) && !ownPick(h, c);
+
+/**
+ * The developer chose to give their own instruction for a handled finding. From that moment what was ready no
+ * longer goes ahead, even before the instruction is written: choosing it is saying "not that".
+ */
+export const ownPick = (h: BriefHandled, c: Choices) => h.status === 'ready' && c.picks[h.id] === OTHER;
+/** ...and has written it. */
+export const instructed = (h: BriefHandled, c: Choices) => ownPick(h, c) && !!c.notes[h.id]?.trim();
 
 /** What the list says about a PR from its brief: how many decisions are left for the developer, and the next one. */
 export function outlook(b: Brief, c: Choices): BriefOutlook {
@@ -144,7 +173,8 @@ export function requestItems(b: Brief, c: Choices): RequestItem[] {
     const pick = chosen(d, c);
     return pick ? { id: d.id, kind: 'decision', title: pick, detail: d.title } : { id: d.id, kind: 'open', title: 'Decision needed', detail: d.title };
   });
-  const kept = b.handled.filter((h) => h.status === 'ready' && !over(h, c));
+  const kept = b.handled.filter((h) => h.status === 'ready' && !over(h, c) && !ownPick(h, c));
+  for (const h of b.handled.filter((x) => ownPick(x, c))) items.push(instructed(h, c) ? { id: h.id, kind: 'decision', title: c.notes[h.id]!.trim(), detail: h.title } : { id: h.id, kind: 'open', title: 'Instruction needed', detail: h.title });
   const fixes = kept.filter((h) => h.kind === 'fix');
   const replies = kept.filter((h) => h.kind === 'reply');
   const reopened = b.handled.filter((h) => h.kind === 'reply' && over(h, c));
@@ -164,14 +194,15 @@ export function buildRequest(b: Brief, c: Choices, now: Date = new Date()): Desk
   return {
     repo: b.repo, number: b.number, headSha: b.headSha, sentAt: now.toISOString(),
     decisions: b.decisions.filter((d) => decided(d, c)).map((d) => {
-      const pick = c.picks[d.id]!;
+      const pick = pickOf(d, c)!;
       // "dismiss" goes through as the choice: the request prompt says what it means.
       return pick === OTHER ? { id: d.id, title: d.title, choice: OTHER, instruction: c.notes[d.id]!.trim() } : { id: d.id, title: d.title, choice: pick };
     }),
-    apply: b.handled.filter((h) => h.status === 'ready' && !over(h, c)).map((h) => h.id),
+    apply: b.handled.filter((h) => h.status === 'ready' && !over(h, c) && !ownPick(h, c)).map((h) => h.id),
     push: b.handled.filter((h) => h.status === 'applied').map((h) => h.id),
     skip: b.handled.filter((h) => h.kind === 'fix' && over(h, c)).map((h) => h.id),
     reopen: b.handled.filter((h) => h.kind === 'reply' && over(h, c)).map((h) => h.id),
+    instruct: b.handled.filter((h) => instructed(h, c)).map((h) => ({ id: h.id, title: h.title, instruction: c.notes[h.id]!.trim() })),
   };
 }
 
@@ -274,7 +305,7 @@ export function briefPrompt(pr: PrDetail, file: string | null, opts: AnalysisOpt
     '2. It is likely in real use, not a far-fetched case.',
     '3. It is caused by what this pull request changes. A real problem in code this pull request doesn’t touch is out of scope here.',
     'Then sort it:',
-    '- A decision for me: it passes, and it’s serious, the fix involves a real choice, or you and the reviewer disagree. Give 2 to 4 options and mark one recommended. For a product or design question, recommend nothing.',
+    '- A decision for me: it passes, and it’s serious, the fix involves a real choice, or you and the reviewer disagree. Give 2 to 4 options and mark one "recommended": that one goes ahead unless I change it. A product or design question is mine to answer, so recommend nothing there; mark the option you lean towards with "lean" instead, and say why in its "detail".',
     '- Handled, kind "fix": it passes, with one obvious fix you have ready.',
     '- Handled, kind "reply": it doesn’t pass. Start its "outcome" with which way: "Ruled out" (name the code that makes it impossible, with file and line), "Not reproduced" (say what you tried), "Unlikely in practice" (say why), or "Outside this pull request" (say where it belongs). Draft the reply for its thread.',
     'Never drop a finding: I can reopen anything you handled. A P0 finding you can’t settle either way comes to me as a decision.',
@@ -289,12 +320,15 @@ export function briefPrompt(pr: PrDetail, file: string | null, opts: AnalysisOpt
     '',
     file ? `Write the brief as JSON to ${file}:` : 'Reply with the brief as JSON:',
     `{ "repo": "${pr.repo}", "number": ${pr.number}, "headSha": "${pr.headSha}", "updatedAt": "<now, ISO 8601>", "summary": "What the PR does, in one sentence",`,
+    '  "verdict": "A few words I read first: is anything blocking? For example: No blockers", "overview": "One or two sentences: what the reviewers said, and what you found",',
     '  "decisions": [{ "id": "d1", "kind": "defect | dispute | product | design | conflict", "title": "The problem in plain language", "why": "Why it matters", "severity": 1, "source": "Found by Codex · Confirmed by Claude", "ref": "src/a.ts:12",',
     '    "options": [{ "id": "o1", "title": "What to do", "detail": "What it costs or changes", "recommended": true, "changes": [{ "path": "src/a.ts", "patch": "@@ -10,3 +10,3 @@\\n context\\n-old\\n+new" }] }],',
     '    "evidence": [{ "who": "Codex", "text": "What it found" }, { "who": "Claude", "text": "How to make it happen, and what you checked, with file and line" }] }],',
-    '  "handled": [{ "id": "h1", "kind": "fix | reply", "status": "ready", "title": "The finding", "outcome": "Fix ready · 4 lines", "evidence": [{ "who": "Codex", "text": "What it found" }], "changes": [{ "path": "src/a.ts", "patch": "@@ ..." }], "reply": "The exact words to post on the thread" }] }',
+    '  "handled": [{ "id": "h1", "kind": "fix | reply", "status": "ready", "title": "The finding", "outcome": "Fix ready · 4 lines", "evidence": [{ "who": "Codex", "text": "What it found" }], "changes": [{ "path": "src/a.ts", "patch": "@@ ..." }], "reply": "The exact words to post on the thread", "caution": "Only when I should know something before this goes out" }] }',
     'I approve from what the brief shows, so show it: give every ready fix, and every option you already have a change for, its "changes" as unified diff hunks, and give every "reply" finding the exact words you would post.',
+    'A reply goes out under my name, so it must be true as written. Don’t say something is done unless it is. If a reply promises something (a follow-up ticket, a later change) or depends on something not done yet, say so in that item’s "caution".',
     'Write plainly, for someone who won’t read the code. Keep every id stable if you update the brief later.',
+    ...(file ? ['When the file is written, tell me in two or three plain sentences what you found, and that the details and the choices are in Review Desk. Don’t list ids, and don’t offer to act on them in chat: I decide in Review Desk.'] : []),
   ].filter((l, i, all) => l !== '' || all[i - 1] !== '').join('\n');
 }
 
@@ -309,6 +343,7 @@ export function requestPrompt(pr: PrDetail, req: DeskRequest, files: { brief: st
     req.apply.length ? `${plural(req.apply.length, 'item')} you had ready to apply` : '',
     req.reopen.length ? `${plural(req.reopen.length, 'finding')} I reopened` : '',
     req.push.length ? `${plural(req.push.length, 'change')} I’ve read and want pushed` : '',
+    req.instruct.length ? `${plural(req.instruct.length, 'finding')} I gave my own instruction for` : '',
   ].filter(Boolean).join(', ');
   return [
     `Carry out my Review Desk request for ${pr.repo}#${pr.number}: ${todo || 'nothing new'}.`,
@@ -318,6 +353,7 @@ export function requestPrompt(pr: PrDetail, req: DeskRequest, files: { brief: st
       ? [`The brief is in ${files.brief} and my request is in ${files.request}. Read both first; they are the record for this PR.`]
       : ['My request, as JSON (the ids are the ones in the brief you wrote):', JSON.stringify(req)]),
     'Do what the request says for each decision, make the changes listed under "apply" on your machine, leave "skip" alone, and draft a fix for each finding under "reopen".',
+    ...(req.instruct.length ? ['For each finding under "instruct", do what my instruction says in place of the fix or reply you had ready, and bring the result back in the brief for me to read.'] : []),
     ...(req.decisions.some((d) => d.choice === DISMISS) ? ['A decision whose choice is "dismiss" is one I judged not a real problem. Change no code for it. Draft a short reply for its thread that says so, and list it under "handled" as a "reply" with status "ready" and an outcome that starts "Not a problem".'] : []),
     'Push only the changes listed under "push", and post only the replies under "apply": I have read those. Anything else you change stays on your machine until I’ve seen it in the brief.',
     RULES_LOCAL,

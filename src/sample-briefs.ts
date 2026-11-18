@@ -4,6 +4,8 @@ const BRIEFS: Record<string, unknown> = {
   'calebksmith/portfolio#55': {
     repo: 'calebksmith/portfolio', number: 55, headSha: '9d07f3e', updatedAt: new Date(Date.now() - 12 * 60_000).toISOString(),
     summary: 'Shows which company opened each access link, by day, in the weekly report.',
+    verdict: '1 blocker: the access token is still logged',
+    overview: 'Codex left 3 findings. Two are real and have a fix ready, and one is ruled out. Claude also found a question the pull request doesn’t answer.',
     decisions: [
       {
         id: 'token-in-log', kind: 'defect', severity: 1, source: 'Found by Codex · Confirmed by Claude', ref: 'src/lib/track.ts:61',
@@ -26,6 +28,7 @@ const BRIEFS: Record<string, unknown> = {
         why: 'The report groups opens by day in Pacific time. Nothing says which time zone a customer elsewhere should see. Nothing is broken; it is a choice about how the product behaves.',
         options: [
           { id: 'yes', title: 'Yes, Pacific time for everyone', detail: 'Recorded on the pull request as confirmed by you.' },
+          { id: 'local', title: 'Each customer’s own time zone', detail: 'About 20 lines. The report needs each customer’s time zone, which the account already stores.', lean: true },
           { id: 'ask', title: 'Ask the product owner', detail: 'Claude posts the question on the pull request. The merge waits for an answer.' },
         ],
         evidence: [{ who: 'Claude', text: 'found the time zone set in scripts/report.mjs line 14 while checking Codex’s findings. Codex did not raise it; it is not a defect.' }],
@@ -47,13 +50,16 @@ const BRIEFS: Record<string, unknown> = {
           { who: 'Codex', text: 'said the day and the company are joined into one key that could collide.' },
           { who: 'Claude', text: 'showed it cannot happen. The key joins them with “|”, which a company name cannot contain, in src/lib/analytics.ts line 19.' },
         ],
-        reply: 'The key uses “|” as the separator, and company names can’t contain it, so two companies can’t share a row.',
+        reply: 'The key uses “|” as the separator, and company names can’t contain it, so two companies can’t share a row. I’ll add a test for it in a follow-up.',
+        caution: 'The reply promises a follow-up test',
       },
     ],
   },
   'calebksmith/portfolio#52': {
     repo: 'calebksmith/portfolio', number: 52, headSha: '0b8e4f1', updatedAt: new Date(Date.now() - 60 * 60_000).toISOString(),
     summary: 'Shows each case study’s medal, an icon and a name, on its card.',
+    verdict: 'No blockers',
+    overview: 'You asked one question on the card layout, and Codex left one finding that is ruled out.',
     decisions: [
       {
         id: 'medal-name-place', kind: 'design', severity: null, source: 'Raised by you · Needs someone to look', ref: 'src/components/WorkCard.tsx:44',

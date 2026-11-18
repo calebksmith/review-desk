@@ -609,11 +609,20 @@ describe('Controller: briefs', () => {
   it('tells the list what each brief is waiting for, and keeps it in step as you decide', async () => {
     const { c, last } = setup();
     await c.handle({ type: 'ready' });
-    expect(last().outlook[key]).toMatchObject({ total: 2, needed: 2, next: 'The error handler still logs the access token' });
+    // The defect has a recommendation, which stands; the product question is the one waiting.
+    expect(last().outlook[key]).toMatchObject({ total: 2, needed: 1, next: 'Should the weekly report use Pacific time for every customer?' });
     expect(last().outlook['calebksmith/portfolio#57']).toBeUndefined();
     await c.handle({ type: 'openPr', key });
-    await c.handle({ type: 'pick', decision: 'token-in-log', option: 'redact' });
-    expect(last().outlook[key]).toMatchObject({ needed: 1, next: 'Should the weekly report use Pacific time for every customer?' });
+    await c.handle({ type: 'pick', decision: 'report-time-zone', option: 'yes' });
+    expect(last().outlook[key]).toMatchObject({ needed: 0, next: null });
+    // A handled finding can be kept, turned around, or given your own instruction.
+    await c.handle({ type: 'settle', id: 'key-collision', how: 'over' });
+    expect(last().choices.overruled).toEqual(['key-collision']);
+    await c.handle({ type: 'settle', id: 'key-collision', how: 'other' });
+    await c.handle({ type: 'note', decision: 'key-collision', text: 'Drop the promise' });
+    expect(last().choices).toMatchObject({ overruled: [], picks: { 'key-collision': 'other' }, notes: { 'key-collision': 'Drop the promise' } });
+    await c.handle({ type: 'settle', id: 'key-collision', how: 'keep' });
+    expect(last().choices.picks['key-collision']).toBeUndefined();
   });
 
   it('counts a PR as with the agent from sending until the brief is written again', async () => {

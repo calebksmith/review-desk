@@ -123,6 +123,11 @@ export class Controller {
         case 'pick': await this.choose((c) => { const { [msg.decision]: was, ...rest } = c.picks; return { ...c, picks: was === msg.option ? rest : { ...rest, [msg.decision]: msg.option } }; }); break;
         case 'note': await this.choose((c) => ({ ...c, notes: { ...c.notes, [msg.decision]: msg.text } })); break;
         case 'overrule': await this.choose((c) => ({ ...c, overruled: c.overruled.includes(msg.id) ? c.overruled.filter((x) => x !== msg.id) : [...c.overruled, msg.id] })); break;
+        case 'settle': await this.choose((c) => {
+          const { [msg.id]: _pick, ...picks } = c.picks;
+          const overruled = c.overruled.filter((x) => x !== msg.id);
+          return { ...c, picks: msg.how === 'other' ? { ...picks, [msg.id]: OTHER } : picks, overruled: msg.how === 'over' ? [...overruled, msg.id] : overruled };
+        }); break;
         case 'sendRequest': await this.sendRequest(); break;
         case 'ask': await this.ask(msg.decision); break;
         case 'prepareBrief': await this.prepareBrief(msg.skip ?? []); break;
@@ -694,8 +699,9 @@ const newId = () => `d${Date.now().toString(36)}${Math.random().toString(36).sli
 
 /** Choices that still fit the brief: picks for decisions and options it has, overrules for findings it has. */
 function prune(c: Choices, b: Brief): Choices {
-  const picks = Object.fromEntries(Object.entries(c.picks).filter(([id, option]) => { const d = b.decisions.find((x) => x.id === id); return !!d && (option === OTHER || option === DISMISS || d.options.some((o) => o.id === option)); }));
-  const notes = Object.fromEntries(Object.entries(c.notes).filter(([id]) => b.decisions.some((d) => d.id === id)));
+  const ready = (id: string) => b.handled.some((h) => h.id === id && h.status === 'ready');
+  const picks = Object.fromEntries(Object.entries(c.picks).filter(([id, option]) => { const d = b.decisions.find((x) => x.id === id); return d ? option === OTHER || option === DISMISS || d.options.some((o) => o.id === option) : option === OTHER && ready(id); }));
+  const notes = Object.fromEntries(Object.entries(c.notes).filter(([id]) => b.decisions.some((d) => d.id === id) || ready(id)));
   // Choices saved before a field existed read back without it.
   return { picks, notes, overruled: (c.overruled ?? []).filter((id) => b.handled.some((h) => h.id === id)), asked: (c.asked ?? []).filter((id) => b.decisions.some((d) => d.id === id)) };
 }

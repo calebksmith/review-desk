@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { analysisPlan, askPrompt, briefFor, briefPath, briefPrompt, generalComments, buildRequest, canSend, chosen, decided, EMPTY_CHOICES, isStale, outlook, parseBrief, requestItems, requestPath, requestPrompt, tally } from '../src/brief';
+import { analysisPlan, askPrompt, briefFor, briefPath, briefPrompt, generalComments, buildRequest, byYou, canSend, chosen, decided, isCall, pickOf, EMPTY_CHOICES, isStale, outlook, parseBrief, requestItems, requestPath, requestPrompt, tally } from '../src/brief';
 import { OTHER, type Brief, type Choices, type PrDetail } from '../src/protocol';
 import { sampleBrief } from '../src/sample-briefs';
 import { SampleSource } from '../src/sample';
@@ -57,12 +57,31 @@ describe('parseBrief', () => {
 });
 
 describe('choices', () => {
-  it('counts a decision as made once an option is picked', () => {
+  it('lets a recommendation stand until you change it, and leaves a question open until you answer', () => {
     const b = brief();
-    const d = b.decisions[0]!;
-    expect(decided(d, EMPTY_CHOICES)).toBe(false);
-    expect(chosen(d, pick({ [d.id]: 'redact' }))).toBe('Redact the path in the error handler too');
+    const [d, q] = [b.decisions[0]!, b.decisions[1]!];
+    // The agents recommend an option on the defect: it's in force without a click, and it isn't "your" choice.
+    expect(decided(d, EMPTY_CHOICES)).toBe(true);
+    expect(chosen(d, EMPTY_CHOICES)).toBe('Redact the path in the error handler too');
+    expect(byYou(d, EMPTY_CHOICES)).toBe(false);
+    expect(isCall(d)).toBe(false);
+    expect(chosen(d, pick({ [d.id]: 'leave' }))).toBe('Leave it and remove the new test');
+    expect(byYou(d, pick({ [d.id]: 'leave' }))).toBe(true);
     expect(decided(d, pick({ [d.id]: 'gone' }))).toBe(false);
+    // A product question is yours: the agent's lean is shown, never chosen for you.
+    expect(isCall(q)).toBe(true);
+    expect(q.options.find((o) => o.lean)?.id).toBe('local');
+    expect(pickOf(q, EMPTY_CHOICES)).toBeUndefined();
+    expect(decided(q, EMPTY_CHOICES)).toBe(false);
+  });
+
+  it('reads a recommendation on a product question as a lean, and keeps one mark per decision', () => {
+    const b = parseBrief({ decisions: [
+      { id: 'p', kind: 'product', title: 'P', options: [{ id: 'a', title: 'A', recommended: true }, { id: 'b', title: 'B', lean: true }] },
+      { id: 'd', kind: 'defect', title: 'D', options: [{ id: 'a', title: 'A', lean: true }, { id: 'b', title: 'B', recommended: true }, { id: 'c', title: 'C', recommended: true }] },
+    ] }, { repo: 'acme/web', number: 1 })!;
+    expect(b.decisions[0]!.options).toEqual([{ id: 'a', title: 'A', detail: '', lean: true }, { id: 'b', title: 'B', detail: '' }]);
+    expect(b.decisions[1]!.options).toEqual([{ id: 'a', title: 'A', detail: '' }, { id: 'b', title: 'B', detail: '', recommended: true }, { id: 'c', title: 'C', detail: '' }]);
   });
 
   it('needs the instruction written before “Something else” counts', () => {
@@ -74,15 +93,18 @@ describe('choices', () => {
 
   it('tallies what was handled, what you decided or overruled, and what is left', () => {
     const b = brief();
-    expect(tally(b, EMPTY_CHOICES)).toEqual({ handled: 2, byYou: 0, needed: 2 });
-    expect(tally(b, pick({ 'token-in-log': 'redact' }, { overruled: ['no-company'] }))).toEqual({ handled: 1, byYou: 2, needed: 1 });
+    // Untouched: two findings handled, one decision standing as recommended, one question waiting.
+    expect(tally(b, EMPTY_CHOICES)).toEqual({ handled: 3, byYou: 0, needed: 1 });
+    expect(tally(b, pick({ 'token-in-log': 'leave' }, { overruled: ['no-company'] }))).toEqual({ handled: 1, byYou: 2, needed: 1 });
+    // Your own instruction on a handled finding is your change too.
+    expect(tally(b, pick({ 'key-collision': OTHER }, { notes: { 'key-collision': 'Drop the promise' } }))).toEqual({ handled: 2, byYou: 1, needed: 1 });
   });
 });
 
 describe('the request', () => {
   it('lists every decision, made or not, then what the agents have ready', () => {
     const b = brief();
-    expect(requestItems(b, EMPTY_CHOICES).map((i) => i.kind)).toEqual(['open', 'open', 'fix', 'reply']);
+    expect(requestItems(b, EMPTY_CHOICES).map((i) => i.kind)).toEqual(['decision', 'open', 'fix', 'reply']);
     const items = requestItems(b, pick({ 'token-in-log': 'redact' }, { overruled: ['no-company', 'key-collision'] }));
     expect(items.map((i) => i.kind)).toEqual(['decision', 'open', 'reopen']);
     expect(items[0]!.title).toBe('Redact the path in the error handler too');
@@ -91,9 +113,10 @@ describe('the request', () => {
   it('can be sent with decisions still open, but not with nothing in it', () => {
     const b = brief();
     expect(canSend(b, EMPTY_CHOICES)).toBe(true);
-    const only: Brief = { ...b, handled: [] };
+    // A question nobody has answered is all there is: nothing to send yet.
+    const only: Brief = { ...b, decisions: [b.decisions[1]!], handled: [] };
     expect(canSend(only, EMPTY_CHOICES)).toBe(false);
-    expect(canSend(only, pick({ 'token-in-log': 'leave' }))).toBe(true);
+    expect(canSend(only, pick({ 'report-time-zone': 'yes' }))).toBe(true);
   });
 
   it('carries the choices, the instruction, and what to apply, skip and reopen', () => {
@@ -107,8 +130,29 @@ describe('the request', () => {
     expect(req).toMatchObject({ apply: ['no-company'], skip: [], reopen: ['key-collision'] });
   });
 
-  it('leaves out decisions that aren’t made', () => {
-    expect(buildRequest(brief(), EMPTY_CHOICES).decisions).toEqual([]);
+  it('sends the recommendations that stand, and leaves out questions that aren’t answered', () => {
+    const b = brief();
+    expect(buildRequest(b, EMPTY_CHOICES).decisions).toEqual([{ id: 'token-in-log', title: b.decisions[0]!.title, choice: 'redact' }]);
+  });
+
+  it('carries your own instruction for a handled finding in place of what was ready', () => {
+    const b = brief();
+    const c = pick({ 'key-collision': OTHER }, { notes: { 'key-collision': 'Reword it without the promise' } });
+    const req = buildRequest(b, c);
+    expect(req.apply).toEqual(['no-company']);
+    expect(req.instruct).toEqual([{ id: 'key-collision', title: b.handled[1]!.title, instruction: 'Reword it without the promise' }]);
+    expect(requestItems(b, c).map((i) => i.title)).toContain('Reword it without the promise');
+    // Chosen but not written yet: what was ready no longer goes ahead, and nothing is sent for it yet.
+    const blank = buildRequest(b, pick({ 'key-collision': OTHER }));
+    expect(blank).toMatchObject({ apply: ['no-company'], instruct: [] });
+    expect(requestItems(b, pick({ 'key-collision': OTHER })).map((i) => i.title)).toContain('Instruction needed');
+  });
+
+  it('keeps a caution, a verdict and an overview from the analysis', () => {
+    const b = brief();
+    expect(b.verdict).toBe('1 blocker: the access token is still logged');
+    expect(b.overview).toContain('Codex left 3 findings');
+    expect(b.handled[1]!.caution).toBe('The reply promises a follow-up test');
   });
 });
 
@@ -264,8 +308,8 @@ describe('what you approve is shown first', () => {
 describe('outlook', () => {
   it('says how many decisions are left and which is next', () => {
     const b = brief();
-    expect(outlook(b, EMPTY_CHOICES)).toEqual({ total: 2, needed: 2, next: b.decisions[0]!.title });
-    expect(outlook(b, pick({ 'token-in-log': 'redact' }))).toEqual({ total: 2, needed: 1, next: b.decisions[1]!.title });
+    expect(outlook(b, EMPTY_CHOICES)).toEqual({ total: 2, needed: 1, next: b.decisions[1]!.title });
+    expect(outlook(b, pick({ 'token-in-log': OTHER }))).toEqual({ total: 2, needed: 2, next: b.decisions[0]!.title });
     expect(outlook(b, pick({ 'token-in-log': 'redact', 'report-time-zone': 'yes' }))).toEqual({ total: 2, needed: 0, next: null });
   });
 });

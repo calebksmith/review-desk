@@ -1,4 +1,4 @@
-import { analysisPlan, canSend, chosen, decided, generalComments, isStale, requestItems, tally, type PlanItem, type RequestItem } from '../src/brief';
+import { analysisPlan, byYou, canSend, chosen, decided, generalComments, instructed, isCall, isStale, over, ownPick, pickOf, requestItems, tally, type PlanItem } from '../src/brief';
 import { AGENT_ROUNDS, CODEX_ASK, codexAsk, codexRound, isCodex, SCOPES } from '../src/rounds';
 import { parsePatch } from '../src/patch';
 import { DISMISS, OTHER, prKey } from '../src/protocol';
@@ -35,14 +35,12 @@ interface View {
   evidence: string[];
   /** Options whose code change is showing, as "decision|option". */
   changes: string[];
-  /** The request bar's item list is showing. */
-  bar: boolean;
   method: MergeMethod | null;
 }
 
 let host: HostState | null = null;
 const saved = vscode.getState() as Partial<View> | undefined;
-let view: View = { open: {}, skip: {}, scope: {}, summary: false, filter: 'all', repo: '', sort: 'next', groups: {}, evidence: [], changes: [], bar: false, method: null, ...(saved && typeof saved === 'object' && 'open' in saved ? saved : {}) };
+let view: View = { open: {}, skip: {}, scope: {}, summary: false, filter: 'all', repo: '', sort: 'next', groups: {}, evidence: [], changes: [], method: null, ...(saved && typeof saved === 'object' && 'open' in saved ? saved : {}) };
 /** Instructions being typed, by "PR key|decision id": shown at once, sent to the host a moment later. */
 const typing = new Map<string, string>();
 let copied = false;
@@ -125,7 +123,7 @@ function choicesNow(h: HostState): Choices {
   return { ...h.choices, notes };
 }
 
-/** The one open row: what the reader last opened, else the first decision still waiting on them. */
+/** The one open row: what the reader last opened, else the first question still waiting on them. */
 function openRow(pr: PrDetail, b: Brief, c: Choices): string {
   const set = view.open[prKey(pr)];
   if (set !== undefined) return set;
@@ -136,14 +134,28 @@ function openRow(pr: PrDetail, b: Brief, c: Choices): string {
 function diff(changes: BriefChange[]): string {
   return changes.map((c) => `<div class="diff"><div class="dpath">${esc(c.path)}</div>${parsePatch(c.patch).map((l) => (l.kind === 'gap' ? '' : `<div class="dl ${l.kind}"><span class="dn">${l.newNo ?? l.oldNo ?? ''}</span><span class="dm">${l.kind === 'add' ? '+' : l.kind === 'del' ? '−' : ''}</span><span class="dt">${esc(l.text)}</span></div>`)).join('')}</div>`).join('');
 }
+/** How big a change is, for the row: "3 lines, 1 file". */
+const size = (changes: BriefChange[]) => `${plural(changes.reduce((n, ch) => n + parsePatch(ch.patch).filter((l) => l.kind === 'add' || l.kind === 'del').length, 0), 'line')}, ${plural(changes.length, 'file')}`;
 
 const evidence = (lines: BriefLine[]) => lines.map((l) => `<p class="ev">${l.who ? `<b>${esc(l.who)}</b> ` : ''}${esc(l.text)}</p>`).join('');
 
+/**
+ * Every row on the briefing is the same object, whether it's a question for the developer or something already
+ * handled: what was found on the left, what happens about it in a column on the right, and the choices inside.
+ * A caution has a line of its own under the title, so nothing beside the title ever moves it.
+ */
+function shell(id: string, open: boolean, o: { lead: string; title: string; sub: string; caution?: string; out: string; outSub: string; need?: boolean; chat?: boolean; body: string }): string {
+  return `<div class="item" id="row-${esc(id)}"><button type="button" class="ih" data-row="${esc(id)}" aria-expanded="${open}">${o.lead}
+    <span class="it"><span class="itt${o.need || open ? ' b' : ''}">${esc(o.title)}</span>${o.sub ? `<span class="its">${o.sub}</span>` : ''}${o.caution ? `<span class="itc">${oct(GH.alert)}${esc(o.caution)}</span>` : ''}</span>
+    <span class="oc${o.need ? ' need' : ''}"><b>${esc(o.out)}</b>${o.outSub ? `<span>${esc(o.outSub)}</span>` : ''}</span>${o.chat ? `<span class="chat" role="img" aria-label="Asked in chat" title="Asked in chat">${oct(GH.comment)}</span>` : ''}<span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${open ? o.body : ''}</div>`;
+}
+
+const radio = (attrs: string, on: boolean, title: string, detail: string, tag = '') => `<button type="button" role="radio" class="opt${on ? ' on' : ''}" aria-checked="${on}" ${attrs}><span class="radio"></span><span class="ot"><b>${esc(title)}</b>${detail ? `<span>${esc(detail)}</span>` : ''}</span>${tag ? `<span class="pill${tag === 'Recommended' ? '' : ' lean'}">${tag}</span>` : ''}</button>`;
+
 function decisionRow(d: BriefDecision, c: Choices, open: boolean): string {
   const done = decided(d, c);
-  const pick = c.picks[d.id];
-  const said = chosen(d, c);
-  const option = (id: string, title: string, detail: string, rec: boolean) => `<button type="button" role="radio" class="opt${pick === id ? ' on' : ''}${rec ? ' rec' : ''}" aria-checked="${pick === id}" data-pick="${esc(d.id)}" data-option="${esc(id)}"><span class="radio"></span><span class="ot"><b>${esc(title)}</b><span>${esc(detail)}</span></span>${rec ? '<span class="pill">Recommended</span>' : ''}</button>`;
+  const pick = pickOf(d, c);
+  const yours = byYou(d, c);
   const showEv = view.evidence.includes(d.id);
   const asked = c.asked.includes(d.id);
   // An option whose change is ready can be read before it's picked.
@@ -153,48 +165,123 @@ function decisionRow(d: BriefDecision, c: Choices, open: boolean): string {
     const shown = view.changes.includes(key);
     return `<button type="button" class="more sub" data-chg="${esc(key)}" aria-expanded="${shown}"><span class="tw${shown ? ' open' : ''}">${I.chev}</span>${shown ? 'Hide' : 'Show'} the change</button>${shown ? `<div class="sub">${diff(o.changes)}</div>` : ''}`;
   };
-  const body = !open ? '' : `<div class="body">
-    <div class="kind"><b>${KIND[d.kind]}</b>${d.severity != null ? `<span class="sev">P${d.severity}</span>` : ''}<span>${esc(d.source)}</span>${d.again ? `<span class="pill">Raised again by ${esc(d.again)}</span>` : ''}</div>
+  const option = (id: string, title: string, detail: string, tag = '') => radio(`data-pick="${esc(d.id)}" data-option="${esc(id)}"`, pick === id, title, detail, tag);
+  const body = `<div class="body">
     <div class="act${done ? '' : ' wait'}">
-      ${d.why ? `<p>${esc(d.why)}</p>` : ''}
-      <div class="opts" role="radiogroup" aria-label="${esc(d.title)}">${d.options.map((o) => option(o.id, o.title, o.detail, !!o.recommended) + change(o)).join('')}${option(DISMISS, 'Not a problem', 'Nothing changes. Claude drafts a reply that says so.', false)}${option(OTHER, 'Something else', 'Tell Claude what to do instead.', false)}</div>
+      ${d.why ? `<p>${esc(d.why)}</p>` : ''}${d.again ? `<p class="note">Raised again by ${esc(d.again)}.</p>` : ''}
+      <div class="opts" role="radiogroup" aria-label="${esc(d.title)}">${d.options.map((o) => option(o.id, o.title, o.detail, o.recommended ? 'Recommended' : o.lean ? 'Claude leans this way' : '') + change(o)).join('')}${option(DISMISS, 'Not a problem', 'Nothing changes. Claude drafts a reply that says so.')}${option(OTHER, 'Something else', 'Tell Claude what to do instead.')}</div>
       ${pick === OTHER ? `<div class="field"><label for="note-${esc(d.id)}">Your instruction to Claude</label><textarea id="note-${esc(d.id)}" data-note="${esc(d.id)}" rows="2" placeholder="Say what Claude should do instead">${esc(c.notes[d.id] ?? '')}</textarea></div>` : ''}
     </div>
     <div class="foot">${d.evidence.length ? `<button type="button" class="more" data-ev="${esc(d.id)}" aria-expanded="${showEv}"><span class="tw${showEv ? ' open' : ''}">${I.chev}</span>${showEv ? 'Hide' : 'Show'} evidence${d.ref ? ` <span class="mono">${esc(d.ref)}</span>` : ''}</button>` : '<span></span>'}
       <span class="askrow">${asked ? '<span class="mu">Asked in chat</span>' : ''}<button type="button" class="lnk" data-ask="${esc(d.id)}">${asked ? 'Ask again' : 'Ask Claude about this'}</button></span></div>
     ${showEv ? `<div class="evs">${evidence(d.evidence)}</div>` : ''}
   </div>`;
-  return `<div class="item" id="row-${esc(d.id)}"><button type="button" class="ih" data-row="${esc(d.id)}" aria-expanded="${open}">
-    ${done ? `<span class="st ok">${I.check}</span>` : '<span class="st"><span class="dot"></span></span>'}
-    <span class="it${!done || open ? ' b' : ''}">${esc(d.title)}</span>${asked ? `<span class="chat" role="img" aria-label="Asked in chat" title="Asked in chat">${oct(GH.comment)}</span>` : ''}<span class="out${done ? '' : ' need'}">${done ? `You · ${esc(said)}` : 'Decision needed'}</span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${body}</div>`;
+  return shell(d.id, open, {
+    lead: done ? `<span class="st ok">${I.check}</span>` : '<span class="st"><span class="dot"></span></span>',
+    title: d.title,
+    sub: [KIND[d.kind], d.severity != null ? `P${d.severity}` : '', esc(d.source)].filter(Boolean).join(' · '),
+    out: done ? chosen(d, c)! : 'Your call', outSub: done ? (yours ? 'your choice' : 'recommended') : '', need: !done, chat: asked, body,
+  });
 }
+
+/** The gate's verdict on a finding in a few words ("Ruled out", "Outside this pull request"), from the start of its outcome. */
+const short = (outcome: string) => outcome.split(/ · |: |\. /)[0]!.trim().slice(0, 44);
 
 function handledRow(x: BriefHandled, c: Choices, open: boolean): string {
   const ready = x.status === 'ready';
-  const over = ready && c.overruled.includes(x.id);
   const fix = x.kind === 'fix';
   const applied = x.status === 'applied';
-  const outcome = over ? (fix ? 'You · Skipped' : 'You · Reopened') : applied ? 'Changed on your machine · not pushed' : x.status === 'done' ? (fix ? 'Pushed' : 'Reply posted') : x.outcome;
-  const body = !open ? '' : `<div class="body">${x.again ? `<p class="note">Raised again by ${esc(x.again)}. It stays settled unless you reopen it.</p>` : ''}${evidence(x.evidence)}
-    ${x.changes ? `<div class="shown"><span class="sl">${applied ? 'The change, as made on your machine' : x.status === 'done' ? 'The change' : 'The change, if you approve'}</span>${diff(x.changes)}</div>` : ''}
+  const own = ownPick(x, c);
+  const isOver = over(x, c);
+  const blank = own && !instructed(x, c);
+  const who = x.evidence[0]?.who ?? '';
+  const out = x.status === 'done' ? [fix ? 'Pushed' : 'Reply posted', '']
+    : applied ? ['Read the change', 'not pushed yet']
+    : blank ? ['Write your instruction', '']
+    : own ? [c.notes[x.id]!.trim(), 'your choice']
+    : isOver ? [fix ? 'Skip the fix' : 'Fix it instead', 'your choice']
+    : fix ? ['Fix it', x.changes ? size(x.changes) : ''] : ['Reply', 'no code change'];
+  const pick = (how: 'keep' | 'over' | 'other', on: boolean, title: string, detail: string, tag = '') => radio(`data-settle="${esc(x.id)}" data-how="${how}"`, on, title, detail, tag);
+  const body = `<div class="body">${x.again ? `<p class="note">Raised again by ${esc(x.again)}. It stays settled unless you change it.</p>` : ''}${evidence(x.evidence)}
+    ${x.changes ? `<div class="shown"><span class="sl">${applied ? 'The change, as made on your machine' : x.status === 'done' ? 'The change' : 'The change, if it goes ahead'}</span>${diff(x.changes)}</div>` : ''}
     ${x.reply ? `<div class="shown"><span class="sl">${x.status === 'done' ? 'The reply, as posted' : 'The reply, posted under your name'}</span><blockquote class="quote">${esc(x.reply)}</blockquote></div>` : ''}
-    ${ready ? `<div class="hact"><button type="button" class="btn" data-over="${esc(x.id)}">${over ? 'Undo' : fix ? 'Skip this fix' : 'Reopen finding'}</button>${over ? `<span class="hint">${fix ? 'Claude won’t change this. The finding stays open on GitHub.' : 'Claude will draft a fix and bring it back for your decision.'}</span>` : ''}</div>` : applied ? '<span class="hint">Read the change above. It is pushed only when you send it.</span>' : ''}</div>`;
-  return `<div class="item" id="row-${esc(x.id)}"><button type="button" class="ih" data-row="${esc(x.id)}" aria-expanded="${open}">
-    ${applied ? '<span class="st"><span class="dot"></span></span>' : `<span class="st ${over ? 'over' : 'ok'}">${over ? I.undo : I.check}</span>`}
-    <span class="it${open || applied ? ' b' : ''}">${esc(x.title)}</span><span class="out${applied ? ' need' : ''}">${x.again ? 'Raised again · ' : ''}${esc(outcome)}</span><span class="tw${open ? ' open' : ''}">${I.chev}</span></button>${body}</div>`;
+    ${ready ? `<div class="act"><span class="sl">What Claude does</span><div class="opts" role="radiogroup" aria-label="What Claude does about: ${esc(x.title)}">
+        ${pick('keep', !isOver && !own, fix ? 'Apply this fix' : 'Post this reply', fix ? 'On your machine. It comes back for you to read before it’s pushed.' : 'No code change.', 'Recommended')}
+        ${pick('over', isOver, fix ? 'Skip it' : 'Fix it instead', fix ? 'Nothing changes. The finding stays open on GitHub.' : 'Claude drafts a fix and brings it back for you to read.')}
+        ${pick('other', own, 'Something else', fix ? 'Tell Claude what to do instead.' : 'Tell Claude what to do, or how to reword the reply.')}</div>
+        ${own ? `<div class="field"><label for="note-${esc(x.id)}">Your instruction to Claude</label><textarea id="note-${esc(x.id)}" data-note="${esc(x.id)}" rows="2" placeholder="Say what Claude should do instead">${esc(c.notes[x.id] ?? '')}</textarea></div>` : ''}</div>`
+      : applied ? '<span class="hint">Read the change above. It is pushed only when you send it.</span>' : ''}</div>`;
+  return shell(x.id, open, {
+    lead: applied ? '<span class="st"><span class="dot"></span></span>' : `<span class="st ${isOver || own ? 'over' : 'ok'}">${isOver || own ? I.undo : I.check}</span>`,
+    title: x.title,
+    sub: [fix ? 'Confirmed' : esc(short(x.outcome)), who ? `raised by ${esc(who)}` : ''].filter(Boolean).join(' · '),
+    ...(x.caution && x.status !== 'done' ? { caution: x.caution } : {}),
+    out: out[0]!, outSub: `${x.again ? 'raised again · ' : ''}${out[1]}`.replace(/ · $/, ''), need: applied || blank, body,
+  });
 }
 
-function decisions(pr: PrDetail, b: Brief, h: HostState): string {
+/**
+ * What happens when the button is pressed, as a numbered list: what Claude does, what's left for the developer,
+ * and the step that finishes the PR. The button sits on the list, so what it starts is what's written above it.
+ */
+function nextSteps(pr: PrDetail, b: Brief, c: Choices, h: HostState): string {
+  const items = requestItems(b, c);
+  const ready = b.handled.filter((x) => x.status === 'ready' && !over(x, c) && !ownPick(x, c));
+  const unwritten = b.handled.filter((x) => ownPick(x, c) && !instructed(x, c)).length;
+  const fixes = ready.filter((x) => x.kind === 'fix').length;
+  const replies = ready.filter((x) => x.kind === 'reply');
+  const warned = replies.filter((x) => x.caution).length;
+  const reopened = b.handled.filter((x) => x.kind === 'reply' && over(x, c)).length;
+  const made = b.decisions.filter((d) => decided(d, c));
+  const own = b.handled.filter((x) => instructed(x, c)).length;
+  const push = b.handled.filter((x) => x.status === 'applied').length;
+  const needed = b.decisions.length - made.length;
+  const step = (text: string, sub = '', cls = '') => `<li${cls ? ` class="${cls}"` : ''}><b>${esc(text)}</b>${sub ? `<span>${sub}</span>` : ''}</li>`;
+  const steps = [
+    fixes ? step(`Claude applies ${plural(fixes, 'fix', 'fixes')}`, 'On your machine. You read each change here before it’s pushed.') : '',
+    ...(made.length > 3 ? [step(`Claude carries out ${plural(made.length, 'decision')}`)] : made.map((d) => step(`Claude: ${chosen(d, c)}`, esc(d.title)))),
+    reopened ? step(`Claude drafts a fix for ${plural(reopened, 'finding')} you reopened`, 'It comes back here for you to read.') : '',
+    own ? step(`Claude follows your instruction on ${plural(own, 'finding')}`) : '',
+    replies.length ? step(`Claude posts ${plural(replies.length, 'reply', 'replies')}`, `Under your name, as shown above.${warned ? ` <span class="warn">${replies.length === 1 ? 'It has' : warned === replies.length ? 'Each has' : warned === 1 ? '1 has' : `${warned} have`} a caution to read first.</span>` : ''}`) : '',
+    push ? step(`Claude pushes ${plural(push, 'change')} you’ve read`) : '',
+    unwritten ? step(`You write your instruction for ${plural(unwritten, 'finding')}`, unwritten === 1 ? 'Nothing happens about it until you do.' : 'Nothing happens about them until you do.', 'you') : '',
+    needed ? step(`You answer ${plural(needed, 'question')}`, needed === 1 ? 'It’s left out until you do.' : 'They’re left out until you do.', 'you') : '',
+    pr.mine && pr.isDraft ? step('You mark it ready for review', 'Once the changes are pushed.', 'you') : !pr.mine && pr.myReview !== 'approved' ? step('You approve it, or request changes', '', 'you') : '',
+  ].filter(Boolean).join('');
+  const ok = canSend(b, c);
+  const pushOnly = ok && items.every((i) => i.kind === 'push' || i.kind === 'open');
+  const custom = tally(b, c).byYou > 0;
+  const label = h.sentAt ? 'Send again' : pushOnly ? 'Push changes' : custom ? 'Send to Claude' : 'Go with the recommendations';
+  const note = h.sentAt ? `Sent ${ago(h.sentAt)}. This page updates when Claude writes back.` : !ok ? 'Answer a question to have something to send.' : pushOnly ? 'Pushes only the changes you’ve read.' : 'Nothing is pushed until you’ve read it.';
+  // Once the request is with Claude this PR waits on it, so the way on is the next one that needs you.
+  const next = h.sentAt ? h.queue.filter((p) => p.state === 'open' && prKey(p) !== prKey(pr) && !h.working.includes(prKey(p)) && priority(p).section === 'you').sort(priorityOrder({ queue: h.queue, blockerLabels: h.blockerLabels }))[0] : undefined;
+  return `<div class="dh sec"><h2>${h.sentAt ? 'With Claude now' : 'Suggested next steps'}</h2></div>
+    <div class="items"><ol class="nsl">${steps}</ol><div class="of"><span class="hint">${note}</span><span class="ora"><button type="button" class="btn${h.sentAt ? '' : ' primary'}" data-do="send"${ok ? '' : ' disabled'}>${label}</button>${next ? `<button type="button" class="btn primary" data-pr="${esc(prKey(next))}">Next pull request</button>` : ''}</span></div></div>`;
+}
+
+/**
+ * An analyzed PR reads as a briefing, top to bottom: the verdict first, then the questions only the developer
+ * can answer, then everything already handled (each with what happens about it, changeable in one click), then
+ * the next steps with the one button that starts them.
+ */
+function briefing(pr: PrDetail, b: Brief, h: HostState): string {
   const c = choicesNow(h);
   const t = tally(b, c);
   const open = openRow(pr, b, c);
-  const rest = [t.handled ? `${t.handled} handled for you` : '', t.byYou ? `${t.byYou} decided by you` : ''].filter(Boolean).join(' · ');
-  const notes = [
-    h.sentAt ? `<p class="note">Sent to Claude ${ago(h.sentAt)}. This list updates when Claude writes back.</p>` : '',
-    isStale(b, pr) ? '<p class="note warn">New commits were pushed after this was analyzed. <button type="button" class="lnk" data-do="prepare">Analyze again</button></p>' : '',
-  ].join('');
-  return `<div class="dh"><h2>Decisions</h2><span class="tally">${rest}${rest && t.needed ? ' · ' : ''}${t.needed ? `<b class="need">${plural(t.needed, 'decision')} needed</b>` : ''}</span></div>${notes}
-    <div class="items">${b.decisions.map((d) => decisionRow(d, c, open === d.id)).join('')}${b.handled.map((x) => handledRow(x, c, open === x.id)).join('')}</div>`;
+  const calls = b.decisions.filter(isCall);
+  const settled = b.decisions.filter((d) => !isCall(d));
+  const fixes = b.handled.filter((x) => x.kind === 'fix');
+  const replies = b.handled.filter((x) => x.kind !== 'fix');
+  const count = settled.length + b.handled.length;
+  const head = [b.verdict, t.needed ? `${plural(t.needed, 'question')} ${t.needed === 1 ? 'needs' : 'need'} your call` : 'Nothing needs your call'].filter(Boolean).join('. ');
+  const stale = isStale(b, pr) ? '<p class="note warn">New commits were pushed after this was analyzed. <button type="button" class="lnk" data-do="prepare">Analyze again</button></p>' : '';
+  return `<div class="vd"><h2>${esc(head)}.</h2>${b.overview ? `<p>${esc(b.overview)}</p>` : ''}</div>${stale}
+    ${calls.length ? `<div class="dh sec"><h2>Needs your call</h2><span class="tally">${t.needed ? `<b class="need">${plural(t.needed, 'question')} to answer</b>` : 'All answered'}</span></div>
+      <div class="items">${calls.map((d) => decisionRow(d, c, open === d.id)).join('')}</div>` : ''}
+    ${count ? `<div class="dh sec"><h2 class="okh">${I.check}Handled for you</h2><span class="tally">${plural(count, 'finding')}${t.byYou - calls.filter((d) => decided(d, c)).length > 0 ? ` · ${t.byYou - calls.filter((d) => decided(d, c)).length} changed by you` : ''}</span></div>
+      <p class="note">Nothing is needed from you unless you disagree. Open one to read it or change it.</p>
+      <div class="items">${fixes.map((x) => handledRow(x, c, open === x.id)).join('')}${settled.map((d) => decisionRow(d, c, open === d.id)).join('')}${replies.map((x) => handledRow(x, c, open === x.id)).join('')}</div>` : ''}
+    ${nextSteps(pr, b, c, h)}`;
 }
 
 const TONE_ICON: Record<Tone, string> = { ok: `<span class="st ok">${I.check}</span>`, bad: `<span class="st bad">${I.x}</span>`, warn: `<span class="st warn">${oct(GH.alert)}</span>`, run: '<span class="st"><span class="dot"></span></span>', muted: '<span class="st"><span class="dot quiet"></span></span>' };
@@ -323,7 +410,7 @@ function reviews(pr: PrDetail, h: HostState): string {
   if (r.done || r.waiting || pr.mine) {
     const detail = r.waiting ? `Reviewing${r.askedAt ? ` · asked ${ago(r.askedAt)}` : ''}` : !r.done ? 'Not asked yet'
       : [r.reviewedAt ? `Reviewed ${ago(r.reviewedAt)}` : 'Reviewed', r.done > AGENT_ROUNDS ? `${r.done} rounds` : `round ${r.done} of ${AGENT_ROUNDS}`, r.open ? `<span class="warn">${plural(r.open, 'finding')} open</span>` : 'nothing open', r.stale ? '<span class="warn">new commits since</span>' : '', r.done >= AGENT_ROUNDS ? 'time for a person' : ''].filter(Boolean).join(' · ');
-    row(av('C'), 'Codex', detail, pr.mine && !r.waiting ? `${pick('codex')}<button type="button" class="btn${step === 'codex' ? ' primary' : ' sm'}" data-do="codex" title="Posts a comment on the pull request that asks Codex"${off}>${r.done ? 'Request another review' : 'Request review'}</button>` : '');
+    row(av('C'), 'Codex', detail, pr.mine && !r.waiting ? `${pick('codex')}<button type="button" class="btn${step === 'codex' && !h.brief ? ' primary' : ' sm'}" data-do="codex" title="Posts a comment on the pull request that asks Codex"${off}>${r.done ? 'Request another review' : 'Request review'}</button>` : '');
   }
   for (const p of pr.reviewers.filter((x) => !isCodex(x.login))) {
     const at = pr.conversation.flatMap((it) => (it.kind === 'review' && it.comment.author === p.login ? [it.comment.createdAt] : [])).at(-1);
@@ -384,7 +471,7 @@ function brief(h: HostState): string {
     return home(h);
   }
   return `<div class="pad"><header class="ph"><div class="pt"><button type="button" class="lnk backl" data-do="home">${I.back}All pull requests</button><h1>${esc(pr.title)}</h1><p class="role">${role(pr)}</p></div><span class="pmeta"><button type="button" class="lnk mono" data-ext="${esc(pr.url)}" title="Open on GitHub" aria-label="Open ${esc(pr.repo)}#${pr.number} on GitHub">${esc(pr.repo)}#${pr.number}${I.ext}</button></span></header>
-    <div class="cols"><div class="main">${h.brief ? decisions(pr, h.brief, h) : openCard(pr, h)}${reviews(pr, h)}</div>${about(pr, h)}</div></div>`;
+    <div class="cols"><div class="main">${h.brief ? briefing(pr, h.brief, h) : openCard(pr, h)}${reviews(pr, h)}</div>${about(pr, h)}</div></div>`;
 }
 
 /* ---------- Home: every pull request that involves you, across repositories, by what it needs ---------- */
@@ -437,33 +524,28 @@ function home(h: HostState): string {
 /* ---------- The bar along the bottom: the request and the one main button ---------- */
 
 const VERB: Record<MergeMethod, string> = { squash: 'Squash and merge', merge: 'Merge pull request', rebase: 'Rebase and merge' };
-const ITEM_ICON: Record<RequestItem['kind'], string> = { decision: I.check, open: I.ask, fix: I.fix, reply: I.reply, reopen: I.undo, push: I.push };
 
 function bar(h: HostState): string {
   const pr = h.pr;
   if (!pr || pr.state !== 'open') return '';
-  const wrap = (inner: string, list = '') => `<div class="bar">${list}<div class="barrow">${inner}</div></div>`;
+  const wrap = (inner: string) => `<div class="bar"><div class="barrow">${inner}</div></div>`;
+  const method = view.method && pr.mergeMethods.includes(view.method) ? view.method : pr.mergeMethods[0] ?? 'squash';
   const b = h.brief;
   if (b) {
-    const c = choicesNow(h);
-    const items = requestItems(b, c);
-    const needed = tally(b, c).needed;
-    const ok = canSend(b, c);
-    // What sending does and doesn't do. Replies go out as shown; a code change is made on your machine and comes back to be read first.
-    const pushOnly = ok && items.every((i) => i.kind === 'push' || i.kind === 'open');
-    const note = !ok ? 'Choose an option to send.' : pushOnly ? 'Pushes only the changes you’ve read.' : 'Replies post as shown. Code changes come back here before they’re pushed.';
-    const list = view.bar ? `<div class="req">${items.map((it) => `<button type="button" class="ri" data-goto="${esc(it.id)}" title="Show on page"><span class="rk">${ITEM_ICON[it.kind]}</span><span class="rtx"><span class="rt1${it.kind === 'open' ? ' need' : ''}">${esc(it.title)}</span>${it.detail ? `<span class="rt2">${esc(it.detail)}</span>` : ''}</span><span class="rg">${I.goto}</span></button>`).join('')}<span class="reqnote">${note}</span></div>` : '';
-    // Once the request is with Claude this PR waits on it, so the way on is the next one that needs you.
-    const next = h.sentAt ? h.queue.filter((p) => p.state === 'open' && prKey(p) !== prKey(pr) && !h.working.includes(prKey(p)) && priority(p).section === 'you').sort(priorityOrder({ queue: h.queue, blockerLabels: h.blockerLabels }))[0] : undefined;
-    return wrap(`<button type="button" class="bt" data-do="bar" aria-expanded="${view.bar}"><span class="tw up${view.bar ? ' open' : ''}">${I.chev}</span><b>${h.sentAt ? 'Request sent' : 'Your request'}</b><span class="mu">${plural(items.length, 'item')}</span></button>
-      ${needed && ok ? `<button type="button" class="warnb" data-do="needed" title="Show the decision">${oct(GH.alert)}${plural(needed, 'decision')} needed <span class="lnk">Show</span></button>` : ''}
-      <span class="barnote">${note}</span>
-      ${pr.mine && pr.isDraft ? `<button type="button" class="btn" data-do="ready"${h.busy ? ' disabled' : ''}>Ready for review</button>` : ''}
-      ${!pr.mine && pr.myReview !== 'approved' ? `<button type="button" class="btn${items.length ? '' : ' primary'}" data-do="approve"${h.busy ? ' disabled' : ''}>Approve</button>` : ''}
-      <button type="button" class="btn ${h.sentAt || !items.length ? '' : 'primary'}" data-do="send"${ok ? '' : ' disabled'}>${h.sentAt ? 'Send again' : pushOnly ? 'Push changes' : 'Send to Claude'}</button>
-      ${next ? `<button type="button" class="btn primary" data-pr="${esc(prKey(next))}">Next pull request</button>` : ''}`, list);
+    // Analyzed: the request and its button are on the page, under the next steps. The bar keeps only what finishes
+    // the PR, and a finishing step that would jump ahead of the request (ready for review, merge) waits until
+    // there is nothing left to send.
+    const busy = h.busy ? ' disabled' : '';
+    const pending = canSend(b, choicesNow(h));
+    const stand = pending ? null : mergeStanding(pr, h.queue, h.expected);
+    const ready = pr.mine && pr.isDraft && !pending;
+    const approve = !pr.mine && pr.myReview !== 'approved';
+    if (!ready && !approve && !stand) return '';
+    return wrap(`<b>${stand ? (stand === 'ready' ? 'Ready to merge' : 'Approved') : ready ? 'Draft' : 'Your review'}</b><span class="barnote">${stand === 'anyway' ? 'Some findings or checks are still open.' : ready ? 'Everything you sent has been carried out.' : ''}</span>
+      ${approve ? `<button type="button" class="btn${pending ? '' : ' primary'}" data-do="approve"${busy}>Approve</button>` : ''}
+      ${ready ? `<button type="button" class="btn primary" data-do="ready"${busy}>Ready for review</button>` : ''}
+      ${stand ? `<button type="button" class="btn${stand === 'ready' ? ' primary' : ''}" data-do="merge" data-method="${method}"${busy}>${VERB[method]}</button>` : ''}`);
   }
-  const method = view.method && pr.mergeMethods.includes(view.method) ? view.method : pr.mergeMethods[0] ?? 'squash';
   const step = nextStep(pr, h);
   if (step === 'merge') {
     return wrap(`<b>Ready to merge</b><span class="barnote">GitHub is checked again before merging.</span>
@@ -499,7 +581,7 @@ function bar(h: HostState): string {
 
 /* ---------- Render ---------- */
 
-const SCROLLERS = ['.scroll', '.req'];
+const SCROLLERS = ['.scroll'];
 
 function render(): void {
   if (!host) return;
@@ -514,16 +596,6 @@ function render(): void {
     const el = document.getElementById(active.id) as HTMLTextAreaElement | null;
     if (el) { el.focus(); el.setSelectionRange(active.at, active.at); }
   }
-}
-
-/** Opens a row of the Decisions list and brings it into view. */
-function goTo(id: string): void {
-  if (!host?.pr) return;
-  save({ open: { ...view.open, [prKey(host.pr)]: id } });
-  const el = document.getElementById(`row-${id}`);
-  el?.scrollIntoView({ block: 'nearest' });
-  el?.classList.add('flash');
-  window.setTimeout(() => document.getElementById(`row-${id}`)?.classList.remove('flash'), 1600);
 }
 
 /* ---------- Events ---------- */
@@ -572,7 +644,7 @@ document.addEventListener('change', (e) => {
 });
 
 document.addEventListener('click', (e) => {
-  const t = (e.target as HTMLElement).closest<HTMLElement>('[data-pr],[data-group],[data-filter],[data-expect],[data-keep],[data-del],[data-row],[data-pick],[data-over],[data-ev],[data-chg],[data-ask],[data-goto],[data-ext],[data-do]');
+  const t = (e.target as HTMLElement).closest<HTMLElement>('[data-pr],[data-group],[data-filter],[data-expect],[data-keep],[data-del],[data-row],[data-pick],[data-over],[data-ev],[data-chg],[data-ask],[data-settle],[data-ext],[data-do]');
   if (!t || (t as HTMLButtonElement).disabled || !host) return;
   const d = t.dataset;
   const pr = host.pr;
@@ -583,7 +655,11 @@ document.addEventListener('click', (e) => {
   else if (d.keep) send({ type: 'keepDraft', id: d.keep });
   else if (d.del) send({ type: 'deleteDraft', id: d.del });
   else if (d.row && pr) save({ open: { ...view.open, [prKey(pr)]: (host.brief ? openRow(pr, host.brief, choicesNow(host)) : view.open[prKey(pr)] ?? '') === d.row ? '' : d.row } });
+  else if (d.settle && d.how) send({ type: 'settle', id: d.settle, how: d.how as 'keep' | 'over' | 'other' });
   else if (d.pick && d.option && pr && host.brief) {
+    // The recommendation is already in force: pressing it again changes nothing.
+    const at = host.brief.decisions.find((x) => x.id === d.pick);
+    if (at && !host.choices.picks[at.id] && pickOf(at, host.choices) === d.option) return;
     // Keep the row open on "Something else" (there's an instruction to write); otherwise let it move on to the next decision.
     const open = { ...view.open };
     if (d.option === OTHER) open[prKey(pr)] = d.pick; else delete open[prKey(pr)];
@@ -595,10 +671,7 @@ document.addEventListener('click', (e) => {
   else if (d.ev) save({ evidence: view.evidence.includes(d.ev) ? view.evidence.filter((k) => k !== d.ev) : [...view.evidence, d.ev] });
   else if (d.chg) save({ changes: view.changes.includes(d.chg) ? view.changes.filter((k) => k !== d.chg) : [...view.changes, d.chg] });
   else if (d.ask) send({ type: 'ask', decision: d.ask });
-  else if (d.goto) goTo(d.goto);
   else if (d.ext) send({ type: 'openExternal', url: d.ext });
-  else if (d.do === 'bar') save({ bar: !view.bar });
-  else if (d.do === 'needed' && pr && host.brief) { const c = choicesNow(host); const next = host.brief.decisions.find((x) => !decided(x, c)); if (next) goTo(next.id); }
   else if (d.do === 'send') send({ type: 'sendRequest' });
   else if (d.do === 'prepare') send({ type: 'prepareBrief', skip: pr ? view.skip[prKey(pr)] ?? [] : [] });
   else if (d.do === 'home') send({ type: 'back' });

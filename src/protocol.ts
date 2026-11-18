@@ -205,8 +205,10 @@ export interface BriefOption {
   detail: string;
   /** The code change this option makes, when the agent has it ready, so it can be read before it's chosen. */
   changes?: BriefChange[];
-  /** The agents' pick. Left out where they can't judge (product and design questions). */
+  /** The agents' pick. It stands unless the developer chooses otherwise. Left out on product and design questions. */
   recommended?: boolean;
+  /** On a product or design question: the way the agent leans. Shown, never chosen for the developer. */
+  lean?: boolean;
 }
 
 /** A finding only the developer can settle: the problem, why it matters, and the ways to resolve it. */
@@ -242,6 +244,8 @@ export interface BriefHandled {
   reply?: string;
   /** Who raised it again after it was settled; the item keeps its earlier outcome. */
   again?: string;
+  /** Something the developer should know before this goes out: the reply promises a ticket, or says something not done yet. */
+  caution?: string;
 }
 
 /** The record an agent writes for one PR. Review Desk reads it and never edits it. */
@@ -253,6 +257,10 @@ export interface Brief {
   updatedAt: string;
   /** What the PR does, in one sentence. */
   summary: string;
+  /** The first thing to know, in a few words: is anything blocking ("No blockers", "1 blocker: the migration loses data"). */
+  verdict: string;
+  /** One or two sentences on what the reviewers said and what the agent found. */
+  overview: string;
   decisions: BriefDecision[];
   handled: BriefHandled[];
 }
@@ -302,6 +310,8 @@ export interface DeskRequest {
   skip: string[];
   /** Ids of ruled-out findings the developer wants fixed after all. */
   reopen: string[];
+  /** Handled findings the developer gave their own instruction for, in place of the fix or reply that was ready. */
+  instruct: { id: string; title: string; instruction: string }[];
 }
 
 /** A PR's identity across repos: "owner/name#123". */
@@ -397,6 +407,8 @@ export type FromWebview =
   | { type: 'note'; decision: string; text: string }
   /** Overrule a handled finding (skip a fix, reopen a ruled-out finding), or take that back. */
   | { type: 'overrule'; id: string }
+  /** Say what happens to a handled finding: what was ready ('keep'), the opposite ('over'), or your own instruction ('other'). */
+  | { type: 'settle'; id: string; how: 'keep' | 'over' | 'other' }
   | { type: 'sendRequest' }
   /** Take a decision to the PR's chat. The decision itself is left as it is. */
   | { type: 'ask'; decision: string }
