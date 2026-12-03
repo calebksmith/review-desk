@@ -63,3 +63,14 @@ The extension host talks to GitHub; the webview only renders. `src/controller.ts
 `src/github.ts` still has the calls the old pull request page used (reviews, line comments, merging one pull request). Only the bulk merge uses them now.
 
 `npm test` runs the unit tests; `npm run typecheck` checks both halves.
+
+## Version history
+
+Each version is tagged, with notes on its [release page](https://github.com/calebksmith/review-desk/releases).
+
+| Version | What changed |
+| --- | --- |
+| [v2.0](https://github.com/calebksmith/review-desk/releases/tag/v2.0) | One checklist for every pull request, and linked work across repos. The per-PR page is gone. |
+| [v1.0-briefing](https://github.com/calebksmith/review-desk/releases/tag/v1.0-briefing) | The 1.0 Briefing page (version 10), kept for reference. 2.0 removed it. |
+| [v1.0](https://github.com/calebksmith/review-desk/releases/tag/v1.0) | A one-screen desk built on a brief and a request for each pull request, a Home page and a "still open" page. |
+| [v0.1](https://github.com/calebksmith/review-desk/releases/tag/v0.1) | The first versions: a review panel with a three-tab page for each pull request, team views, and findings resolved with your agent. |
