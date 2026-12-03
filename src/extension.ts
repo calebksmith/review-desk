@@ -1,9 +1,6 @@
 import * as vscode from 'vscode';
-import { findingsFor, findingsPath } from './agentReview';
-import { briefDir, briefFor, briefPath, requestPath } from './brief';
-import { excludeLocally } from './gitExclude';
-import type { AgentRoute } from './agent';
-import { Controller, type Host } from './controller';
+import { Controller, type AgentRoute, type Host } from './controller';
+import { needsYouCount } from './desk';
 import { GitHubSource } from './github';
 import { prKey, type CommentAction, type FromWebview, type PrSummary } from './protocol';
 import { defaultScope, EVERYTHING_PICK, githubRepos, parseRepositoryInput } from './repos';
@@ -11,7 +8,7 @@ import { EVERYTHING, scopeLabel, type Scope } from './scope';
 import { budgetLow, due, dueOnReturn, QUEUE_EVERY, STALE_ON_RETURN } from './refresh';
 import { SampleSource } from './sample';
 import { SharedSource } from './shared';
-import { milestoneGroups, needsYou, NO_DESK, prRow, queueGroups, repoGroups, type Desk, type GroupBy, type QueueGroup } from './sidebar';
+import { milestoneGroups, prRow, queueGroups, repoGroups, type GroupBy, type QueueGroup } from './sidebar';
 import { parentOf } from './stacks';
 import { bulkMergeable, type Tone } from './status';
 import type { DataSource } from './source';
@@ -65,11 +62,6 @@ export function activate(context: vscode.ExtensionContext): void {
       await context.workspaceState.update(GROUP_BY, pick.by);
       tree.setGroupBy(pick.by);
     }),
-    command('reviewDesk.howItWorks', async () => {
-      if (!(await ensureSource(context))) return;
-      open(context);
-      await controller?.handle({ type: 'showIntro' });
-    }),
     command('reviewDesk.refresh', async () => {
       await tree.refresh();
       await controller?.handle({ type: 'refresh' });
@@ -115,10 +107,7 @@ function startRefreshing(context: vscode.ExtensionContext): void {
     const budget = source?.budget?.() ?? null;
     const watching = vscode.window.state.focused && onScreen();
     if (controller) {
-      const st = controller.snapshot;
-      const d = due({ now, watching, queueAt: controller.queueAt, prAt: st.view === 'pr' && st.pr ? controller.prAt : null, waiting: controller.waitingOnSomething, budget });
-      if (d.pr) void controller.autoRefresh('pr');
-      if (d.queue) void controller.autoRefresh('queue');
+      if (due({ now, watching, queueAt: controller.queueAt, prAt: null, waiting: false, budget }).queue) void controller.autoRefresh();
     } else if (watching && treeView?.visible && !budgetLow(budget, now) && tree.age(now) >= QUEUE_EVERY) {
       void tree.refresh();
     }
@@ -128,10 +117,7 @@ function startRefreshing(context: vscode.ExtensionContext): void {
     const now = Date.now();
     const budget = source?.budget?.() ?? null;
     if (controller) {
-      const st = controller.snapshot;
-      const d = dueOnReturn({ now, queueAt: controller.queueAt, prAt: st.view === 'pr' && st.pr ? controller.prAt : null, budget });
-      if (d.pr) void controller.autoRefresh('pr');
-      if (d.queue) void controller.autoRefresh('queue');
+      if (dueOnReturn({ now, queueAt: controller.queueAt, prAt: null, budget }).queue) void controller.autoRefresh();
     } else if (treeView?.visible && !budgetLow(budget, now) && tree.age(now) >= STALE_ON_RETURN) {
       void tree.refresh();
     }
@@ -303,57 +289,24 @@ function open(context: vscode.ExtensionContext, key?: string): void {
       void webview.postMessage(msg);
       if (msg.type !== 'state') return;
       const st = msg.state;
-      // Whatever the panel learns about the queue (after a refresh, approve or merge) updates the sidebar too.
-      // Decisions waiting and requests with the agent show on the sidebar's rows, so they travel with the queue.
-      if (!st.loading) tree.setQueue(st.queue, { outlook: st.outlook, working: st.working });
-      // The tab says what's open, like any editor tab; the sidebar marks the open PR.
-      if (panel) panel.title = 'Review Desk';
-      if (st.view === 'pr' && st.pr) tree.reveal(prKey(st.pr));
-    },
-    openFile: async (repo, path, line) => {
-      // The PR's repo has to be open here to jump into its files; with several repos in view, find the right folder.
-      const root = await rootOf(repo);
-      if (!root) { void vscode.window.showInformationMessage(`Open ${repo} in VS Code to jump to its files.`); return; }
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.joinPath(root, path));
-      const pos = new vscode.Position(Math.max(0, (line ?? 1) - 1), 0);
-      await vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, selection: new vscode.Range(pos, pos) });
+      // Whatever the panel learns about the list (after a refresh or a merge) updates the sidebar too.
+      if (!st.loading) tree.setQueue(st.queue);
+      if (st.focus) tree.reveal(st.focus);
     },
     openExternal: (url) => { void vscode.env.openExternal(vscode.Uri.parse(url)); },
     confirm: async (question, action) => (await vscode.window.showWarningMessage(question, { modal: true }, action)) === action,
     askAgent,
-    choose: async (title, options) => vscode.window.showQuickPick(options, { title, placeHolder: 'Pick one' }),
     switchRepository: () => { void vscode.commands.executeCommand('reviewDesk.switchRepository'); },
-    findingsFile: async (repo, number) => {
-      const root = await rootOf(repo);
-      if (!root) return null;
-      await excludeReviewDesk(root);
-      await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(root, '.review-desk'));
-      watchFindings(context, root);
-      return vscode.Uri.joinPath(root, findingsPath(repo, number)).fsPath;
-    },
-    readBrief: async (repo, number) => {
-      const root = await rootOf(repo);
-      if (!root) return null;
-      watchBriefs(context, root);
-      try { return JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(vscode.Uri.joinPath(root, briefPath(repo, number))))); } catch { return null; }
-    },
-    briefFile: async (repo, number) => {
-      const root = await briefFolder(context, repo, number);
-      return root ? vscode.Uri.joinPath(root, briefPath(repo, number)).fsPath : null;
-    },
-    writeRequest: async (repo, number, request) => {
-      const root = await briefFolder(context, repo, number);
-      if (!root) return null;
-      const file = vscode.Uri.joinPath(root, requestPath(repo, number));
-      await vscode.workspace.fs.writeFile(file, new TextEncoder().encode(`${JSON.stringify(request, null, 2)}\n`));
-      return { brief: vscode.Uri.joinPath(root, briefPath(repo, number)).fsPath, request: file.fsPath };
+    openHere: async (repos) => {
+      const open = new Set((await gitRepos()).map((r) => r.name.toLowerCase()));
+      return repos.filter((r) => open.has(r.toLowerCase()));
     },
   };
-  // Most of what's remembered belongs to this workspace; "global:" keys (has the intro been seen) belong to the editor.
+  // Most of what's remembered belongs to this workspace; "global:" keys belong to the editor.
   const memory = (key: string) => (key.startsWith('global:') ? context.globalState : context.workspaceState);
   const store = { get: <T>(key: string) => memory(key).get<T>(key), set: (key: string, value: unknown) => memory(key).update(key, value) };
   const actions = vscode.workspace.getConfiguration('reviewDesk').get<CommentAction[]>('commentActions') ?? [];
-  const c = new Controller(source, store, host, label(), actions.filter((a) => a && typeof a.label === 'string' && typeof a.comment === 'string'), blockerLabels());
+  const c = new Controller(source, store, host, label(), actions.filter((a) => a && typeof a.label === 'string' && typeof a.comment === 'string'));
   controller = c;
   webview.onDidReceiveMessage((msg: FromWebview) => c.handle(msg), undefined, context.subscriptions);
   panel.onDidDispose(() => { panel = undefined; controller = undefined; }, undefined, context.subscriptions);
@@ -401,8 +354,8 @@ class GroupItem extends vscode.TreeItem {
 
 /** One PR. This is the only list of them, so the row says what's wrong or waiting (prRow), not just that it exists. */
 class PrItem extends vscode.TreeItem {
-  constructor(readonly pr: PrSummary, queue: readonly PrSummary[] = [], desk: Desk = NO_DESK, showRepo = false) {
-    const row = prRow(pr, queue, desk, showRepo);
+  constructor(readonly pr: PrSummary, queue: readonly PrSummary[] = [], showRepo = false) {
+    const row = prRow(pr, queue, showRepo);
     super(row.label, vscode.TreeItemCollapsibleState.None);
     this.id = `pr:${prKey(pr)}`;
     this.description = row.description;
@@ -421,7 +374,6 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
   readonly onDidChangeTreeData = this.changed.event;
   private view: vscode.TreeView<vscode.TreeItem> | undefined;
   private queue: PrSummary[] | null = null;
-  private desk: Desk = NO_DESK;
   /** Null until chosen: by repo when several are in view, otherwise by what to do next. */
   private by: GroupBy | null = null;
   private message: string | null = null;
@@ -448,7 +400,7 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
   }
 
   /** With several repos in view and no repo heading above it, the row says which repo. */
-  private prItem(pr: PrSummary): PrItem { return new PrItem(pr, this.queue ?? [], this.desk, this.multi() && this.groupBy !== 'repo'); }
+  private prItem(pr: PrSummary): PrItem { return new PrItem(pr, this.queue ?? [], this.multi() && this.groupBy !== 'repo'); }
 
   getParent(item: vscode.TreeItem): vscode.TreeItem | undefined {
     if (!this.queue) return undefined;
@@ -498,9 +450,8 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
   /** How long ago the sidebar's queue loaded. */
   age(now: number): number { return now - this.loadedAt; }
 
-  setQueue(queue: PrSummary[], desk?: Desk): void {
+  setQueue(queue: PrSummary[]): void {
     this.queue = queue;
-    if (desk) this.desk = desk;
     this.message = null;
     this.loadedAt = Date.now();
     this.render();
@@ -508,7 +459,7 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
 
   private render(): void {
     if (this.view) {
-      const n = this.queue ? needsYou(this.queue) : 0;
+      const n = this.queue ? needsYouCount(this.queue) : 0;
       this.view.badge = n ? { value: n, tooltip: `${n} pull request${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} you` } : undefined;
       this.view.message = this.message ?? (this.queue && !this.queue.length ? 'No open pull requests.' : undefined);
     }
@@ -525,52 +476,6 @@ class QueueTree implements vscode.TreeDataProvider<vscode.TreeItem> {
     if (item) return [];
     return this.sections() ?? queueGroups(this.queue, blockerLabels()).map((g) => new GroupItem(g));
   }
-}
-
-/** Keeps .review-desk/ out of git through the repo's local excludes (never its .gitignore). */
-const excludeReviewDesk = (root: vscode.Uri) => excludeLocally(root.fsPath, '.review-desk/', "Review Desk: your agent's review findings");
-
-/** Watches a repo's .review-desk folder; a findings file that appears or changes joins its PR's drafts. */
-const watched = new Set<string>();
-function watchFindings(context: vscode.ExtensionContext, root: vscode.Uri): void {
-  if (watched.has(root.fsPath)) return;
-  watched.add(root.fsPath);
-  const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '.review-desk/*.json'));
-  const load = async (uri: vscode.Uri) => {
-    const at = findingsFor(uri.fsPath);
-    if (!at) return;
-    let raw: unknown;
-    try { raw = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))); } catch { return; } // half-written: wait for the next change
-    if (!controller) open(context);
-    await controller?.importFindings(at, raw);
-  };
-  context.subscriptions.push(watcher, watcher.onDidCreate(load), watcher.onDidChange(load));
-}
-
-/** A PR's folder under .review-desk in its repo, made if needed and kept out of git; undefined when the repo isn't open here. */
-async function briefFolder(context: vscode.ExtensionContext, repo: string, number: number): Promise<vscode.Uri | undefined> {
-  const root = await rootOf(repo);
-  if (!root) return undefined;
-  await excludeReviewDesk(root);
-  await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(root, briefDir(repo, number)));
-  watchBriefs(context, root);
-  return root;
-}
-
-/** Watches a repo's briefs; one that appears or changes shows on its PR if that PR is open in the panel. */
-function watchBriefs(context: vscode.ExtensionContext, root: vscode.Uri): void {
-  const key = `briefs:${root.fsPath}`;
-  if (watched.has(key)) return;
-  watched.add(key);
-  const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(root, '.review-desk/*/brief.json'));
-  const load = async (uri: vscode.Uri) => {
-    const at = briefFor(uri.fsPath);
-    if (!at) return;
-    let raw: unknown;
-    try { raw = JSON.parse(new TextDecoder().decode(await vscode.workspace.fs.readFile(uri))); } catch { return; } // half-written: wait for the next change
-    await controller?.importBrief(at, raw);
-  };
-  context.subscriptions.push(watcher, watcher.onDidCreate(load), watcher.onDidChange(load));
 }
 
 /**

@@ -1,7 +1,8 @@
-import { prKey, type BriefOutlook, type PrSummary } from './protocol';
+import { checklist } from './desk';
+import type { PrSummary } from './protocol';
 import { DEFAULT_BLOCKER_LABELS } from './signals';
 import { parentOf } from './stacks';
-import { isDependabot, plural, priority, priorityOrder, prStatus, type Bucket, type Tone } from './status';
+import { isDependabot, priority, priorityOrder, prStatus, type Bucket, type Tone } from './status';
 
 // The sidebar's PR list: the same buckets as the queue's filters, in the order a reviewer works them.
 
@@ -62,28 +63,18 @@ export function milestoneGroups(queue: PrSummary[], blockerLabels: readonly stri
   return [...named, ...(none.length ? [{ title: 'No milestone', dueOn: null, yourTurn: needsYou(none), groups: queueGroups(none, blockerLabels) }] : [])];
 }
 
-/** What the desk knows beyond GitHub: each analyzed PR's decisions, and which PRs are with the agent. */
-export interface Desk { outlook: Record<string, BriefOutlook>; working: string[] }
-export const NO_DESK: Desk = { outlook: {}, working: [] };
-
 export interface PrRow { label: string; description: string; tooltip: string; tone: Tone; state: 'open' | 'draft' | 'merged' }
 
 /**
  * A PR's one line in the sidebar: its number and title, then what's wrong or waiting, in a few words. This is the
  * only list of PRs, so the row has to answer "does this need me, and for what" without opening it.
  */
-export function prRow(pr: PrSummary, queue: readonly PrSummary[] = [], desk: Desk = NO_DESK, showRepo = false): PrRow {
+export function prRow(pr: PrSummary, queue: readonly PrSummary[] = [], showRepo = false): PrRow {
   const status = prStatus(pr);
-  const key = prKey(pr);
-  const o = desk.outlook[key];
   const parent = parentOf(pr, queue);
-  const open = pr.state === 'open';
-  // In order: it's with the agent; it has decisions waiting; its decisions are made; otherwise what GitHub says.
-  const now: { text: string; tone: Tone } = open && desk.working.includes(key) ? { text: 'Claude is working on your request', tone: 'run' }
-    : open && o?.needed ? { text: `${plural(o.needed, 'decision')} needed`, tone: 'warn' }
-    : open && o?.total ? { text: 'Decisions made, ready to send', tone: 'ok' }
-    : { text: status.quiet ? '' : status.label, tone: status.tone };
-  const description = [showRepo ? pr.repo.split('/')[1] ?? pr.repo : '', parent ? `on #${parent.number}` : '', now.text].filter(Boolean).join(' · ');
-  const tooltip = [`${pr.repo}#${pr.number} ${pr.title}`, [now.text || status.label, o?.needed && o.next ? `Next: ${o.next}` : '', `by ${pr.author}`, `+${pr.additions} −${pr.deletions}`].filter(Boolean).join(' · ')].join('\n');
-  return { label: `#${pr.number} ${pr.title}`, description, tooltip, tone: now.tone, state: pr.state === 'merged' ? 'merged' : pr.isDraft ? 'draft' : 'open' };
+  // The same next step the panel shows for this pull request, so the two never disagree.
+  const now = pr.state === 'open' ? checklist(pr).next : '';
+  const description = [showRepo ? pr.repo.split('/')[1] ?? pr.repo : '', parent ? `on #${parent.number}` : '', now].filter(Boolean).join(' · ');
+  const tooltip = [`${pr.repo}#${pr.number} ${pr.title}`, [now || status.label, `by ${pr.author}`, `+${pr.additions} −${pr.deletions}`].filter(Boolean).join(' · ')].join('\n');
+  return { label: `#${pr.number} ${pr.title}`, description, tooltip, tone: status.tone, state: pr.state === 'merged' ? 'merged' : pr.isDraft ? 'draft' : 'open' };
 }

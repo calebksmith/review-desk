@@ -1,8 +1,8 @@
 {
   "name": "review-desk",
   "displayName": "Review Desk",
-  "description": "Review agent-written pull requests beside the code: what changed, what the checks found, and what's left for you.",
-  "version": "1.0.0",
+  "description": "Every pull request that involves you, across repositories, as one checklist: what's open on each, what's next, and a Claude chat that starts from there.",
+  "version": "2.0.0",
   "publisher": "calebksmith",
   "license": "MIT",
   "repository": { "type": "git", "url": "https://github.com/calebksmith/review-desk" },
@@ -12,7 +12,7 @@
   "activationEvents": ["onStartupFinished"],
   "contributes": {
     "commands": [
-      { "command": "reviewDesk.open", "title": "Open review queue", "category": "Review Desk", "icon": "$(inbox)" },
+      { "command": "reviewDesk.open", "title": "Open pull requests", "category": "Review Desk", "icon": "$(inbox)" },
       { "command": "reviewDesk.openSample", "title": "Open with sample data", "category": "Review Desk" },
       { "command": "reviewDesk.openTeamSample", "title": "Open with team sample data", "category": "Review Desk" },
       { "command": "reviewDesk.switchRepository", "title": "Choose what to review", "category": "Review Desk", "icon": "$(repo)" },
@@ -22,8 +22,7 @@
       { "command": "reviewDesk.refresh", "title": "Refresh", "category": "Review Desk", "icon": "$(refresh)" },
       { "command": "reviewDesk.openPr", "title": "Open pull request", "category": "Review Desk" },
       { "command": "reviewDesk.openOnGitHub", "title": "Open on GitHub", "category": "Review Desk", "icon": "$(link-external)" },
-      { "command": "reviewDesk.groupBy", "title": "Group pull requests by…", "category": "Review Desk", "icon": "$(list-tree)" },
-      { "command": "reviewDesk.howItWorks", "title": "How Review Desk works", "category": "Review Desk", "icon": "$(question)" }
+      { "command": "reviewDesk.groupBy", "title": "Group pull requests by…", "category": "Review Desk", "icon": "$(list-tree)" }
     ],
     "viewsContainers": {
       "activitybar": [{ "id": "reviewDesk", "title": "Review Desk", "icon": "media/review-desk.svg" }]
@@ -44,8 +43,7 @@
         { "command": "reviewDesk.refresh", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "navigation@2" },
         { "command": "reviewDesk.groupBy", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "navigation@3" },
         { "command": "reviewDesk.switchRepository", "when": "view == reviewDesk.queue", "group": "navigation@4" },
-        { "command": "reviewDesk.signOut", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "1_repo@2" },
-        { "command": "reviewDesk.howItWorks", "when": "view == reviewDesk.queue", "group": "2_help@1" }
+        { "command": "reviewDesk.signOut", "when": "view == reviewDesk.queue && reviewDesk.connected", "group": "1_repo@2" }
       ],
       "view/item/context": [
         { "command": "reviewDesk.openOnGitHub", "when": "view == reviewDesk.queue && viewItem == pr", "group": "inline" },
@@ -62,7 +60,7 @@
         "reviewDesk.repository": {
           "type": "string",
           "default": "",
-          "markdownDescription": "Review only this repository, as `owner/name`. Leave empty to review **everything that involves you** across GitHub (plus `#reviewDesk.repositories#` in full), or pick with **Review Desk: Choose what to review**."
+          "markdownDescription": "Show only this repository, as `owner/name`. Leave empty to show **everything that involves you** across GitHub (plus `#reviewDesk.repositories#` in full), or pick with **Review Desk: Choose what to review**."
         },
         "reviewDesk.repositories": {
           "type": "array",
@@ -74,7 +72,7 @@
           "type": "array",
           "items": { "type": "string" },
           "default": ["release-blocker", "hotfix", "blocker", "urgent"],
-          "markdownDescription": "Labels that mean a PR blocks a release. Those PRs go to the top of **Your turn**, marked **Release blocker**."
+          "markdownDescription": "Labels that mean a pull request blocks a release. Those pull requests come first in the sidebar's order."
         },
         "reviewDesk.label": {
           "type": "string",
@@ -84,7 +82,7 @@
         "reviewDesk.commentActions": {
           "type": "array",
           "default": [],
-          "markdownDescription": "Comments you post often, as one-click buttons in a PR's Conversation tab, such as `@codex review`. Set `reviewer` to the account that answers, and its latest reply shows beside the button.",
+          "markdownDescription": "If one of these names Codex, its `comment` is what **Request a Codex review** posts in place of `@codex review`.",
           "items": {
             "type": "object",
             "required": ["label", "comment"],
@@ -100,7 +98,7 @@
           "enum": ["auto", "claudeCode", "chat", "clipboard"],
           "enumDescriptions": ["Claude Code if it's installed, then VS Code's chat, then the clipboard", "A new Claude Code session", "VS Code's chat, in agent mode (Copilot or another chat agent)", "Copy the prompt to paste into any agent"],
           "default": "auto",
-          "markdownDescription": "Where **Fix with agent** sends a failing check. The prompt is filled in, not sent, so you can read it first."
+          "markdownDescription": "Where **Ask Claude** opens its message. The message is filled in, not sent, so you can read it first."
         }
       }
     }

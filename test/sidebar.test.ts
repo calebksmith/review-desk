@@ -48,21 +48,15 @@ describe('sidebar across repos', () => {
     expect(repoGroups([])).toEqual([]);
   });
 
-  it('says on each row what is wrong or waiting, since the sidebar is the only list', async () => {
+  it('says on each row what happens next, the same words the panel uses', async () => {
     const queue = await new SampleSource().listPrs();
     const by = (n: number) => queue.find((p) => p.number === n)!;
     expect(prRow(by(61), queue)).toMatchObject({ label: '#61 Bump eslint from 9.39.5 to 10.12.0', description: '2 checks failing', tone: 'bad', state: 'open' });
-    // The usual state for its group goes unsaid; a draft and a merged PR get their own icon.
-    expect(prRow(by(60), queue).description).toBe('');
+    expect(prRow(by(60), queue).description).toBe('Ready to merge');
+    // A draft and a merged PR get their own icon; a merged one has no next step.
     expect(prRow(by(62), queue).state).toBe('draft');
-    expect(prRow(by(48), queue).state).toBe('merged');
-    // What the desk knows comes before what GitHub says: decisions waiting, decided, or with the agent.
-    const key = 'calebksmith/portfolio#61';
-    expect(prRow(by(61), queue, { outlook: { [key]: { total: 2, needed: 1, next: 'Pick a fix' } }, working: [] })).toMatchObject({ description: '1 decision needed', tone: 'warn' });
-    expect(prRow(by(61), queue, { outlook: { [key]: { total: 2, needed: 1, next: 'Pick a fix' } }, working: [] }).tooltip).toContain('Next: Pick a fix');
-    expect(prRow(by(61), queue, { outlook: { [key]: { total: 2, needed: 0, next: null } }, working: [] }).description).toBe('Decisions made, ready to send');
-    expect(prRow(by(61), queue, { outlook: {}, working: [key] }).description).toBe('Claude is working on your request');
-    expect(prRow(by(61), queue, undefined, true).description).toBe('portfolio · 2 checks failing');
+    expect(prRow(by(48), queue)).toMatchObject({ state: 'merged', description: '' });
+    expect(prRow(by(61), queue, true).description).toBe('portfolio · 2 checks failing');
   });
 
   it('groups by milestone, soonest due first, with the rest under "No milestone"', async () => {

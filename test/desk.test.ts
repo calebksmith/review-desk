@@ -1,176 +1,172 @@
 import { describe, expect, it } from 'vitest';
-import { reviewPrompt } from '../src/agentReview';
-import { EMPTY_CHOICES, parseBrief } from '../src/brief';
-import { Controller, type Host } from '../src/controller';
-import { GitHubSource } from '../src/github';
-import { SUMMARY_MARK, type HostState, type PrDetail, type ToWebview } from '../src/protocol';
-import { codexAsk, CODEX_ASK } from '../src/rounds';
+import { askPrompt, checklist, linkedMark, linkedNote, linkedPrompt, linkedStatus, linkedWork, needsYouCount, ticketOf, ticketPrefixes } from '../src/desk';
+import type { LinkedPr, PrSummary } from '../src/protocol';
 import { SampleSource } from '../src/sample';
-import { postedSummary, summaryState, summaryText } from '../src/summary';
 
-const brief = () => parseBrief({
-  headSha: 'abc1234def',
-  decisions: [
-    { id: 'd1', title: 'Retry has no limit', options: [{ id: 'cap', title: 'Cap it at 5' }, { id: 'leave', title: 'Leave it' }] },
-    { id: 'd2', title: 'Empty state copy', options: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] },
-  ],
-  handled: [
-    { id: 'h1', kind: 'fix', status: 'done', title: 'Token logged in the error path' },
-    { id: 'h2', kind: 'reply', status: 'done', title: 'Race in the cache warmup', outcome: 'Not reproduced · reply posted' },
-    { id: 'h3', kind: 'fix', status: 'ready', title: 'Missing await' },
-  ],
-}, { repo: 'acme/web', number: 1 })!;
+const base: PrSummary = {
+  repo: 'acme/web', number: 7, title: 'Saved carts', author: 'me', url: 'https://github.com/acme/web/pull/7', additions: 0, deletions: 0, updatedAt: '2026-01-02T00:00:00Z', headSha: 'abc', isDraft: false, state: 'open',
+  labels: [], myReview: null, myReviewSha: null, checks: { passed: 3, failed: 0, pending: 0, total: 3 }, mergeable: true, mergeState: 'clean', unresolvedThreads: 0,
+  headRef: 'eng-412-saved-carts', fromFork: false, baseRef: 'main', mine: true, reviewDecision: 'review_required', reviewers: [], reviewRequested: false,
+  createdAt: '2026-01-01T00:00:00Z', requestedAt: null, milestone: null, dependsOn: [], linear: { key: 'ENG-412', url: null }, findingCounts: { p0: 0, p1: 0 }, failing: [], codex: null,
+};
+const pr = (p: Partial<PrSummary> = {}): PrSummary => ({ ...base, ...p });
+const theirs = (p: Partial<PrSummary> = {}): PrSummary => pr({ mine: false, author: 'priya', ...p });
 
-describe('the summary for reviewers', () => {
-  it('says what was fixed, ruled out, decided and left on purpose, and what is still open', () => {
-    const text = summaryText(brief(), { ...EMPTY_CHOICES, picks: { d1: 'cap' } }, ['e2e'])!;
-    expect(text.startsWith(SUMMARY_MARK)).toBe(true);
-    expect(text).toContain('as of `abc1234`');
-    expect(text).toContain('**Fixed (1)**\n- Token logged in the error path');
-    expect(text).toContain('**Ruled out (1)**\n- Race in the cache warmup (not reproduced)');
-    expect(text).toContain('**Decided (1)**\n- Retry has no limit: Cap it at 5');
-    expect(text).toContain('**Left as it is, on purpose (1)**\n- e2e is failing, and that is expected');
-    expect(text).toContain('**Still open (2)**\n- Empty state copy\n- 1 more with a fix or a reply on the way');
+describe('the checklist on your own pull request', () => {
+  it('names the next step in order: conflicts, failing checks, requested changes, comments, a reviewer', () => {
+    const all = { mergeable: false, checks: { passed: 1, failed: 2, pending: 0, total: 3 }, reviewDecision: 'changes_requested' as const, unresolvedThreads: 3 };
+    expect(checklist(pr(all))).toMatchObject({ section: 'you', next: 'Resolve conflicts' });
+    expect(checklist(pr({ ...all, mergeable: true })).next).toBe('Fix failing checks');
+    expect(checklist(pr({ reviewDecision: 'changes_requested', unresolvedThreads: 3 })).next).toBe('Make the requested changes');
+    expect(checklist(pr({ unresolvedThreads: 3 })).next).toBe('Reply to 3 comments');
+    expect(checklist(pr({ unresolvedThreads: 1 })).next).toBe('Reply to 1 comment');
+    expect(checklist(pr()).next).toBe('Assign a reviewer');
   });
 
-  it('has nothing to post until something is settled', () => {
-    const none = parseBrief({ decisions: [{ id: 'd1', title: 'T', options: [{ id: 'a', title: 'A' }, { id: 'b', title: 'B' }] }] }, { repo: 'acme/web', number: 1 })!;
-    expect(summaryText(none, EMPTY_CHOICES)).toBeNull();
+  it('waits on a reviewer who was asked, and is ready once approved or when no review is required', () => {
+    expect(checklist(pr({ reviewers: [{ login: 'priya', state: 'requested' }] }))).toMatchObject({ section: 'wait', next: 'Waiting on priya', reviewer: { text: 'priya was asked', mark: 'off' } });
+    expect(checklist(pr({ reviewDecision: 'approved', reviewers: [{ login: 'priya', state: 'approved' }] }))).toMatchObject({ section: 'you', next: 'Ready to merge', reviewer: { text: 'priya approved', mark: 'ok' } });
+    expect(checklist(pr({ reviewDecision: null }))).toMatchObject({ next: 'Ready to merge', reviewer: { text: 'Not required', mark: 'off' } });
+    expect(checklist(pr({ reviewDecision: null, checks: { passed: 1, failed: 0, pending: 1, total: 2 } }))).toMatchObject({ section: 'wait', next: 'Waiting on checks' });
+    expect(checklist(pr({ reviewDecision: null, mergeState: 'behind' })).next).toBe('Update from main');
   });
 
-  it('knows whether the one on the pull request is yours and still current', () => {
-    const b = brief();
-    const text = summaryText(b, EMPTY_CHOICES)!;
-    const say = (author: string, body: string) => ({ kind: 'comment' as const, comment: { author, text: body, html: '', createdAt: '2026-01-01T00:00:00Z', url: 'https://github.com/acme/web/pull/1#issuecomment-9', isNew: false } });
-    const pr = (conversation: unknown[]) => ({ conversation } as unknown as PrDetail);
-    expect(summaryState(pr([]), b, EMPTY_CHOICES, [], 'me')).toMatchObject({ posted: null, current: false });
-    expect(summaryState(pr([say('me', text)]), b, EMPTY_CHOICES, [], 'me')).toMatchObject({ current: true });
-    expect(summaryState(pr([say('me', text)]), b, { ...EMPTY_CHOICES, picks: { d1: 'cap' } }, [], 'me')).toMatchObject({ current: false, posted: { url: 'https://github.com/acme/web/pull/1#issuecomment-9' } });
-    // Someone else's summary is theirs to update, not yours.
-    expect(postedSummary(pr([say('sam', text)]), 'me')).toBeNull();
+  it('lists a draft apart, with what is wrong with it', () => {
+    expect(checklist(pr({ isDraft: true }))).toMatchObject({ section: 'draft', next: 'Draft', reviewer: { text: 'No reviewer', mark: 'off' } });
+    expect(checklist(pr({ isDraft: true, mergeable: false })).next).toBe('Draft · conflicts');
+    expect(checklist(pr({ isDraft: true, unresolvedThreads: 2 })).next).toBe('Draft · 2 open comments');
+    expect(checklist(pr({ isDraft: true })).lines[0]!.text).toBe('Still a draft.');
+  });
+
+  it('leaves bots out of the reviewer column and puts the one who wants changes first', () => {
+    const reviewers = [{ login: 'chatgpt-codex-connector', state: 'commented' as const }, { login: 'sam', state: 'approved' as const }, { login: 'priya', state: 'changes_requested' as const }];
+    expect(checklist(pr({ reviewers })).reviewer).toEqual({ text: 'priya wants changes, 1 other', mark: 'warn' });
   });
 });
 
-describe('what a review is asked to look at', () => {
-  it('asks Codex for the whole pull request unless a focus is picked', () => {
-    expect(codexAsk('all')).toBe(CODEX_ASK);
-    expect(codexAsk('all', '@codex review please')).toBe('@codex review please');
-    expect(codexAsk('security')).toBe('@codex review for security problems');
-    expect(codexAsk('since')).toContain('Read the whole pull request for context');
+describe('the checklist cells', () => {
+  it('reads checks, conflicts and comments straight from GitHub', () => {
+    expect(checklist(pr())).toMatchObject({ checks: { text: 'Passing', mark: 'ok' }, conflicts: { text: 'No conflicts', mark: 'ok' }, comments: { text: 'None open', mark: 'off' } });
+    expect(checklist(pr({ checks: { passed: 0, failed: 0, pending: 0, total: 0 }, mergeable: null, unresolvedThreads: 4 }))).toMatchObject({ checks: { text: 'No checks' }, conflicts: { text: 'Not known' }, comments: { text: '4 open', mark: 'warn' } });
+    const failing = checklist(pr({ checks: { passed: 1, failed: 1, pending: 0, total: 2 }, failing: ['e2e'] }));
+    expect(failing.checks).toEqual({ text: 'Failing', mark: 'bad' });
+    expect(failing.lines.find((l) => l.mark === 'bad')).toMatchObject({ text: '1 check is failing:', more: 'e2e.' });
   });
 
-  it('has your own agent read the whole pull request, whatever it reports on', async () => {
-    const pr = await new SampleSource('team').getPr('acme/storefront', 102, null);
-    const whole = reviewPrompt(pr, null);
-    expect(whole).toContain('Read the whole pull request first, every commit from');
-    expect(whole).toContain('not only the latest commit. Review the whole pull request.');
-    expect(reviewPrompt(pr, null, 'since')).toContain('Report on what changed since the last review');
-    expect(reviewPrompt(pr, null, 'tests')).toContain('Report on the tests only');
-    // The gate: a finding has to be shown, likely, and about this pull request.
-    expect(whole).toContain('Report a finding only if all three hold');
-  });
-
-  it('tells your agent what was already settled, not only what is still open', async () => {
-    const pr = await new SampleSource().getPr('calebksmith/portfolio', 55, null);
-    const text = reviewPrompt(pr, null);
-    expect(pr.conversation.some((it) => it.kind === 'thread' && it.resolved)).toBe(true);
-    expect(text).toContain('Already settled (raise one again only if the code it is about has changed since):');
-  });
-});
-
-function setup() {
-  const sent: ToWebview[] = [];
-  const store = new Map<string, unknown>();
-  const prompts: string[] = [];
-  const host: Host = { post: (m) => sent.push(m), openFile: () => {}, openExternal: () => {}, confirm: async () => true, askAgent: async (p) => { prompts.push(p); return 'clipboard'; }, choose: async () => undefined, switchRepository: () => {}, findingsFile: async () => null, readBrief: async () => null, writeRequest: async () => null, briefFile: async () => null };
-  const source = new SampleSource();
-  const c = new Controller(source, { get: <T>(k: string) => store.get(k) as T, set: (k, v) => { store.set(k, v); } }, host);
-  const last = (): HostState => (sent.filter((m) => m.type === 'state').at(-1) as { state: HostState }).state;
-  const toast = () => (sent.filter((m) => m.type === 'toast').at(-1) as { text: string } | undefined)?.text;
-  return { c, store, last, prompts, toast, source };
-}
-
-describe('the desk', () => {
-  it('remembers a failing check you called expected, per pull request, and takes it back', async () => {
-    const { c, last, store } = setup();
-    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#55' });
-    await c.handle({ type: 'expectCheck', name: 'Tests' });
-    expect(last().expected).toEqual(['Tests']);
-    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#52' });
-    expect(last().expected).toEqual([]);
-    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#55' });
-    expect(last().expected).toEqual(['Tests']);
-    await c.handle({ type: 'expectCheck', name: 'Tests' });
-    expect(store.get('expected:calebksmith/portfolio#55')).toEqual([]);
-  });
-
-  it('asks Claude only for what is ticked, and leaves an expected failure alone', async () => {
-    const { c, prompts } = setup();
-    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#55' });
-    await c.handle({ type: 'prepareBrief' });
-    expect(prompts.at(-1)).toContain('1 check is failing: Tests');
-    await c.handle({ type: 'prepareBrief', skip: ['check:Tests'] });
-    expect(prompts.at(-1)).not.toContain('is failing');
-    await c.handle({ type: 'expectCheck', name: 'Tests' });
-    await c.handle({ type: 'prepareBrief' });
-    expect(prompts.at(-1)).toContain('Tests is failing and I’ve said that’s expected. Leave it alone.');
-  });
-
-  it('goes back to the list without dropping what is already loaded', async () => {
-    const { c, last } = setup();
-    await c.handle({ type: 'ready' });
-    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#55' });
-    await c.handle({ type: 'back' });
-    expect(last()).toMatchObject({ view: 'queue', pr: null, loading: false, intro: false });
-    expect(last().queue.length).toBeGreaterThan(0);
-  });
-
-  it('posts the summary once, then updates that same comment', async () => {
-    const { c, last, toast, source } = setup();
-    await c.handle({ type: 'ready' });
-    await c.handle({ type: 'openPr', key: 'calebksmith/portfolio#55' });
-    expect(last().brief).not.toBeNull();
-    const first = last().brief!.decisions[0]!;
-    await c.handle({ type: 'pick', decision: first.id, option: first.options[0]!.id });
-    await c.handle({ type: 'postSummary' });
-    expect(toast()).toBe('Posted the summary on #55.');
-    const count = () => last().pr!.conversation.filter((it) => it.kind === 'comment' && it.comment.text.includes(SUMMARY_MARK)).length;
-    expect(count()).toBe(1);
-    await c.handle({ type: 'expectCheck', name: 'Tests' });
-    await c.handle({ type: 'postSummary' });
-    expect(toast()).toBe('Updated the summary on #55.');
-    expect(count()).toBe(1);
-    const posted = (await source.getPr('calebksmith/portfolio', 55, null)).conversation.flatMap((it) => (it.kind === 'comment' && it.comment.text.includes(SUMMARY_MARK) ? [it.comment.text] : []))[0]!;
-    expect(posted).toContain('Tests is failing, and that is expected');
+  it('says whether Codex has reviewed the newest commit, and offers a review when it has not', () => {
+    const none = checklist(pr());
+    expect(none.codex).toEqual({ text: 'Not requested', mark: 'off' });
+    expect(none.lines.find((l) => l.action === 'codex')!.text).toBe('No Codex review.');
+    const stale = checklist(pr({ codex: { at: '2026-01-01T00:00:00Z', current: false } }));
+    expect(stale.codex).toEqual({ text: 'Out of date', mark: 'warn' });
+    expect(stale.lines.find((l) => l.action === 'codex')!.more).toBe('Commits were pushed after that.');
+    const current = checklist(pr({ codex: { at: '2026-01-01T00:00:00Z', current: true } }));
+    expect(current.codex).toEqual({ text: 'Reviewed', mark: 'ok' });
+    expect(current.lines.some((l) => l.action === 'codex')).toBe(false);
+    // Asked from the desk: no second request is offered while the first is out.
+    const asked = checklist(pr({ codex: { at: '2026-01-01T00:00:00Z', current: false } }), true);
+    expect(asked.codex.text).toBe('Requested');
+    expect(asked.lines.some((l) => l.action === 'codex')).toBe(false);
   });
 });
 
-describe('loading a long review from GitHub', () => {
-  it('reads every page of review threads, so the counts are GitHub’s', async () => {
-    const thread = (i: number) => ({ id: `T${i}`, isResolved: i % 2 === 0, isOutdated: false, path: 'a.ts', line: i, originalLine: i, comments: { nodes: [{ author: { login: 'codex' }, createdAt: '2026-01-01T00:00:00Z', body: `P1 finding ${i}`, bodyHTML: '', url: '' }] } });
-    const page = (from: number, to: number, more: boolean) => ({ pageInfo: { hasNextPage: more, endCursor: more ? `c${to}` : null }, nodes: Array.from({ length: to - from }, (_, k) => thread(from + k)) });
-    const src = new GitHubSource('token', { kind: 'repo', repo: 'acme/web' });
-    Object.assign(src as object, { login: 'me' });
-    const cursors: unknown[] = [];
-    const raw = {
-      number: 1, title: 't', url: '', additions: 0, deletions: 0, updatedAt: '2026-01-01T00:00:00Z', createdAt: '2026-01-01T00:00:00Z', isDraft: false, state: 'OPEN', headRefOid: 'abc', headRefName: 'h', baseRefName: 'main',
-      isCrossRepository: false, author: { login: 'a' }, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', reviewDecision: null, body: '', bodyHTML: '', id: 'PR_1', milestone: null,
-      labels: { nodes: [] }, latestReviews: { nodes: [] }, reviewRequests: { nodes: [] }, reviewThreads: { nodes: [] }, recentThreads: { nodes: [] }, timelineItems: { nodes: [] }, commits: { nodes: [] }, repository: { nameWithOwner: 'acme/web' },
-      files: { nodes: [] }, comments: { nodes: [] }, reviews: { nodes: [] }, pending: { nodes: [] }, threads: page(0, 100, true),
-    };
-    (src as unknown as { octokit: unknown }).octokit = {
-      graphql: async (q: string, v: { after?: string }) => {
-        if (q.includes('isRequired')) return { repository: { pullRequest: { commits: { nodes: [] } } } };
-        if (v.after) { cursors.push(v.after); return { repository: { pullRequest: { threads: v.after === 'c100' ? page(100, 200, true) : page(200, 230, false) } } }; }
-        return { repository: { squashMergeAllowed: true, mergeCommitAllowed: false, rebaseMergeAllowed: false, pullRequest: raw } };
-      },
-      paginate: async () => [],
-      pulls: { listFiles: {} }, checks: { listForRef: {} },
-      repos: { getCombinedStatusForRef: async () => ({ data: { statuses: [] } }) },
-    };
-    const pr = await src.getPr('acme/web', 1, null);
-    expect(cursors).toEqual(['c100', 'c200']);
-    expect(pr.conversation.filter((it) => it.kind === 'thread')).toHaveLength(230);
-    expect(pr.unresolvedThreads).toBe(115);
+describe('the checklist on someone else’s pull request', () => {
+  it('is yours when you were asked, or asked again, and theirs once you have answered', () => {
+    expect(checklist(theirs({ reviewRequested: true }))).toMatchObject({ section: 'you', next: 'Review it', reviewer: { text: 'You were asked', mark: 'warn' } });
+    expect(checklist(theirs({ myReview: 'changes_requested', myReviewSha: 'old' }))).toMatchObject({ section: 'you', next: 'Review the new commits' });
+    expect(checklist(theirs({ myReview: 'approved', myReviewSha: 'abc', reviewDecision: 'approved' }))).toMatchObject({ section: 'wait', next: 'Waiting on priya to merge', reviewer: { text: 'You approved', mark: 'ok' } });
+    expect(checklist(theirs({ myReview: 'approved', myReviewSha: 'abc' })).next).toBe('Needs another approval');
+    expect(checklist(theirs({ myReview: 'changes_requested', myReviewSha: 'abc' }))).toMatchObject({ section: 'wait', next: 'Waiting on priya' });
+    expect(checklist(theirs({ reviewers: [{ login: 'sam', state: 'requested' }] }))).toMatchObject({ section: 'wait', next: 'Waiting on sam' });
+  });
+
+  it('keeps Dependabot’s updates in their own section, saying why one can’t merge yet', () => {
+    const bump = theirs({ author: 'dependabot[bot]', title: 'Bump eslint from 9 to 10' });
+    expect(checklist(bump)).toMatchObject({ section: 'deps', next: 'Ready to merge' });
+    expect(checklist({ ...bump, checks: { passed: 0, failed: 2, pending: 0, total: 2 } })).toMatchObject({ section: 'deps', next: '2 checks failing' });
+  });
+});
+
+describe('what Claude is asked', () => {
+  it('names the pull request, states where it stands, and ends with one question', () => {
+    const text = askPrompt(pr({ checks: { passed: 1, failed: 1, pending: 0, total: 2 }, failing: ['e2e'], reviewers: [{ login: 'priya', state: 'requested' }], unresolvedThreads: 2, codex: { at: '2026-01-01T12:00:00Z', current: false } }));
+    expect(text).toContain('Look at pull request #7 in acme/web (ENG-412).');
+    expect(text).toContain('1 check is failing (e2e)');
+    expect(text).toContain('there are no conflicts');
+    expect(text).toContain('commits were pushed after that');
+    expect(text).toContain('priya was asked to review and has not yet');
+    expect(text).toContain('2 review comments are open');
+    expect(text.endsWith('What do I need to do to get this merged, and in what order?')).toBe(true);
+  });
+
+  it('asks for a review when the pull request is someone else’s and waiting on you', () => {
+    const text = askPrompt(theirs({ reviewRequested: true, isDraft: false }));
+    expect(text).toContain('opened by priya');
+    expect(text).toContain('I was asked to review it and have not yet');
+    expect(text.endsWith('what should I say?')).toBe(true);
+    expect(askPrompt(theirs({ myReview: 'approved', myReviewSha: 'abc' })).endsWith('Is anything still needed from me?')).toBe(true);
+  });
+});
+
+describe('the sample data', () => {
+  it('gives every open pull request a section and a next step', async () => {
+    for (const kind of ['solo', 'team'] as const) {
+      const queue = await new SampleSource(kind).listPrs();
+      for (const p of queue.filter((q) => q.state === 'open')) expect(checklist(p).next, `${p.repo}#${p.number}`).not.toBe('');
+      expect(needsYouCount(queue)).toBeGreaterThan(0);
+    }
+  });
+});
+
+const lp = (repo: string, number: number, title: string, state: LinkedPr['state'], headRef: string, extra: Partial<LinkedPr> = {}): LinkedPr =>
+  ({ repo: `acme/${repo}`, number, title, author: 'me', url: '', state, headRef, updatedAt: `2026-01-${String(10 + number % 10).padStart(2, '0')}T00:00:00Z`, conflicts: false, checks: 'passing', ...extra });
+
+describe('linked work', () => {
+  const prs = [
+    lp('web', 1, '[ENG-412] Saved carts in the storefront', 'open', 'me/eng-412-saved-carts'),
+    lp('api', 2, 'ENG-412 | Saved carts endpoint', 'merged', 'eng-412-api'),
+    lp('schema', 3, 'Carts table', 'merged', 'eng412-carts-table'),
+    lp('web', 4, 'ENG-398: Node 22', 'merged', 'eng-398-node'),
+    lp('api', 5, 'ENG-398: Node 22', 'merged', 'eng-398-node'),
+    lp('web', 6, 'Share one lint config', 'open', 'shared-lint', { author: 'sam' }),
+    lp('api', 7, 'Share one lint config', 'draft', 'shared-lint', { author: 'sam', conflicts: true }),
+    lp('web', 8, 'Bump eslint', 'open', 'dependabot/eslint', { author: 'dependabot' }),
+    lp('api', 9, 'Bump eslint', 'open', 'dependabot/eslint', { author: 'dependabot' }),
+    lp('web', 10, 'Upgrade node-22-types', 'open', 'node-22-types'),
+  ];
+
+  it('reads a ticket from the title, or from the branch when the prefix is one the titles use', () => {
+    const known = ticketPrefixes(prs);
+    expect([...known]).toEqual(['ENG']);
+    expect(ticketOf(prs[0]!, known)).toBe('ENG-412');
+    expect(ticketOf(prs[2]!, known)).toBe('ENG-412');
+    // "node-22" looks like a ticket, and isn't one.
+    expect(ticketOf(prs[9]!, known)).toBeNull();
+  });
+
+  it('groups by ticket, then by branch name, and only shows work with something still open in two repositories', () => {
+    const groups = linkedWork(prs, 'me');
+    expect(groups.map((g) => [g.id, g.by, g.repos, g.mine])).toEqual([['ENG-412', 'ticket', 3, true], ['shared-lint', 'branch', 2, false]]);
+    // ENG-398 is all merged, and Dependabot's matching branches aren't a piece of work.
+    expect(groups[0]!.prs.map((p) => p.state)).toEqual(['open', 'merged', 'merged']);
+  });
+
+  it('says where a piece of work stands', () => {
+    const [carts, lint] = linkedWork(prs, 'me');
+    expect(linkedStatus(carts!)).toBe('2 merged. Still open: web#1.');
+    // Newest first.
+    expect(linkedStatus(lint!)).toBe('Still open: api#7 (draft, conflicts), web#6.');
+    expect(linkedNote(lint!.prs.find((p) => p.number === 7)!)).toBe('Draft · conflicts');
+    expect(linkedNote(lp('web', 1, 't', 'closed', 'b'))).toBe('Closed, not merged');
+    expect(linkedNote(lp('web', 1, 't', 'open', 'b', { checks: 'failing' }))).toBe('Open · failing checks');
+    // The same marks as the list: red for what blocks it, a ring for nothing to act on, a dot when it's open and fine.
+    expect([lp('web', 1, 't', 'open', 'b', { checks: 'failing' }), lp('web', 1, 't', 'draft', 'b', { conflicts: true }), lp('web', 1, 't', 'merged', 'b'), lp('web', 1, 't', 'draft', 'b'), lp('web', 1, 't', 'open', 'b')].map(linkedMark)).toEqual(['bad', 'bad', 'off', 'off', 'ok']);
+  });
+
+  it('hands Claude every pull request in the group', () => {
+    const text = linkedPrompt(linkedWork(prs, 'me')[0]!);
+    expect(text).toContain('These 3 pull requests in 3 repositories belong to one piece of work (ENG-412):');
+    expect(text).toContain('- acme/api#2 "ENG-412 | Saved carts endpoint" by me: merged');
+    expect(text).toContain('the order to merge and deploy them');
   });
 });

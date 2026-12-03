@@ -1,4 +1,4 @@
-import type { Draft, MergeMethod, PrDetail, PrSummary, ReviewEvent } from './protocol';
+import type { Draft, LinkedPr, MergeMethod, PrDetail, PrSummary, ReviewEvent } from './protocol';
 import type { Budget } from './refresh';
 
 /** Where review data comes from: GitHub, or the built-in sample PRs. */
@@ -18,7 +18,7 @@ export interface DataSource {
   /** Marks a draft ready for review. */
   markReady(pr: PrDetail): Promise<void>;
   /** Posts a comment on the PR's conversation. */
-  comment(pr: PrDetail, body: string): Promise<void>;
+  comment(pr: Pick<PrSummary, 'repo' | 'number'>, body: string): Promise<void>;
   /** Rewrites a comment of the reviewer's own on the PR's conversation, found by its link. */
   editComment(pr: PrDetail, url: string, body: string): Promise<void>;
   /**
@@ -31,8 +31,8 @@ export interface DataSource {
   resolveThread(pr: PrDetail, threadId: string): Promise<void>;
   /** Posts one line comment or reply right away, outside a review. */
   commentNow(pr: PrDetail, draft: Draft): Promise<Sent>;
-  /** A brief that comes with the data (the samples'), as raw JSON; real briefs are files the host reads. */
-  getBrief?(repo: string, number: number): Promise<unknown>;
+  /** Recent pull requests across these accounts' repositories, open or not, for finding work that spans repos. */
+  listLinked?(owners: string[]): Promise<LinkedPr[]>;
   /** GitHub's hourly allowance as of the last queue load; null when unknown (samples). */
   budget?(): Budget | null;
   /** Drops a cached queue so the next load fetches (after an action, or the Refresh button). */

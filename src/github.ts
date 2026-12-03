@@ -2,7 +2,8 @@ import { Octokit } from '@octokit/rest';
 import { COMMENT_FIELDS, countFindings, toConversation, type RawComment, type RawReview, type RawThread } from './conversation';
 import { logExcerpt } from './logs';
 import { parsePatch } from './patch';
-import type { CheckConclusion, CheckRun, ChecksTally, Draft, FileDiff, MergeMethod, MergeState, PrDetail, PrSummary, ReviewEvent, Reviewer, ViewedState } from './protocol';
+import type { CheckConclusion, CheckRun, ChecksTally, Draft, FileDiff, LinkedPr, MergeMethod, MergeState, PrDetail, PrSummary, ReviewEvent, Reviewer, ViewedState } from './protocol';
+import { isCodex } from './rounds';
 import type { Budget } from './refresh';
 import { combine, scopeLabel, searchQueries, type Scope } from './scope';
 import { parseDependsOn, parseLinear } from './signals';
@@ -19,11 +20,12 @@ const PR_FIELDS = `
   recentThreads: reviewThreads(last: 20) { nodes { isResolved comments(first: 1) { nodes { body } } } }
   author { login }
   labels(first: 10) { nodes { name } }
-  latestReviews(first: 20) { nodes { author { login } state commit { oid } } }
+  latestReviews(first: 20) { nodes { author { login } state submittedAt commit { oid } } }
+  recentComments: comments(last: 20) { nodes { author { login } createdAt } }
   commits(last: 1) { nodes { commit { committedDate statusCheckRollup { contexts(first: 100) { nodes {
     __typename
-    ... on CheckRun { status conclusion }
-    ... on StatusContext { state }
+    ... on CheckRun { name status conclusion }
+    ... on StatusContext { context state }
   } } } } } }
 `;
 
@@ -41,12 +43,14 @@ export interface RawPr {
   recentThreads: { nodes: { isResolved: boolean; comments: { nodes: { body: string }[] } }[] };
   author: { login: string } | null;
   labels: { nodes: { name: string }[] };
-  latestReviews: { nodes: { author: { login: string } | null; state: string; commit: { oid: string } | null }[] };
+  latestReviews: { nodes: { author: { login: string } | null; state: string; submittedAt?: string | null; commit: { oid: string } | null }[] };
+  /** Who commented lately and when, without the words: enough to see whether Codex has answered. */
+  recentComments?: { nodes: { author: { login: string } | null; createdAt: string }[] };
   commits: { nodes: { commit: { committedDate?: string; statusCheckRollup: { contexts: { nodes: RawContext[] } } | null } }[] };
 }
 type RawContext =
-  | { __typename: 'CheckRun'; status: string; conclusion: string | null }
-  | { __typename: 'StatusContext'; state: string };
+  | { __typename: 'CheckRun'; name?: string; status: string; conclusion: string | null }
+  | { __typename: 'StatusContext'; context?: string; state: string };
 
 /** owner and repo for Octokit's REST calls, from "owner/name". */
 function at(repo: string): { owner: string; repo: string } {
@@ -125,6 +129,30 @@ export class GitHubSource implements DataSource {
     this.allowance = data.rateLimit;
     const asked = new Set(data.asked.nodes.map((n) => n.number));
     return [...data.repository.open.nodes, ...data.repository.merged.nodes].map((p) => toSummary(p, me, asked.has(p.number)));
+  }
+
+  /**
+   * Recent pull requests across whole accounts, lightly: enough to see which ones in different repositories belong
+   * to the same ticket or branch. Up to three accounts and three pages each, from the last sixty days.
+   */
+  async listLinked(owners: string[]): Promise<LinkedPr[]> {
+    const since = new Date(Date.now() - 60 * 24 * 60 * 60_000).toISOString().slice(0, 10);
+    const out: LinkedPr[] = [];
+    for (const owner of owners.filter((o) => /^[\w.-]+$/.test(o)).slice(0, 3)) {
+      let after: string | null = null;
+      for (let page = 0; page < 3; page++) {
+        const found: { search: { pageInfo: { hasNextPage: boolean; endCursor: string | null }; nodes: (RawLinked | Record<string, never>)[] } } = await this.octokit.graphql(
+          `query($q: String!, $after: String) { search(query: $q, type: ISSUE, first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { ... on PullRequest {
+            number title url state isDraft headRefName updatedAt mergeable author { login } repository { nameWithOwner }
+            commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } } } } }`,
+          { q: `user:${owner} is:pr archived:false updated:>=${since} sort:updated-desc`, after },
+        );
+        out.push(...found.search.nodes.filter((n): n is RawLinked => 'number' in n).map(toLinked));
+        after = found.search.pageInfo.endCursor;
+        if (!found.search.pageInfo.hasNextPage || !after) break;
+      }
+    }
+    return out;
   }
 
   async getPr(repo: string, number: number, sinceSha: string | null): Promise<PrDetail> {
@@ -298,7 +326,7 @@ export class GitHubSource implements DataSource {
     await this.octokit.pulls.merge({ ...at(pr.repo), pull_number: pr.number, sha: pr.headSha, merge_method: method });
   }
 
-  async comment(pr: PrDetail, body: string): Promise<void> {
+  async comment(pr: Pick<PrSummary, 'repo' | 'number'>, body: string): Promise<void> {
     await this.octokit.issues.createComment({ ...at(pr.repo), issue_number: pr.number, body });
   }
 
@@ -483,6 +511,37 @@ export function toSummary(p: RawPr, me: string, requested = false): PrSummary {
     mergeable: p.mergeable === 'UNKNOWN' ? null : p.mergeable === 'MERGEABLE',
     mergeState: toMergeState(p.mergeStateStatus),
     unresolvedThreads: p.reviewThreads.nodes.filter((t) => !t.isResolved).length,
+    failing: failingNames(p.commits.nodes[0]?.commit.statusCheckRollup?.contexts.nodes ?? []),
+    codex: codexReview(p),
+  };
+}
+
+/**
+ * Codex's latest answer on a PR. With findings it posts a review, which names the commit it read; with none it
+ * posts a comment, which is compared with when the newest commit was made.
+ */
+export function codexReview(p: Pick<RawPr, 'latestReviews' | 'recentComments' | 'commits' | 'headRefOid'>): { at: string; current: boolean } | null {
+  const head = p.commits.nodes[0]?.commit.committedDate;
+  const seen: { at: string; current: boolean }[] = [];
+  for (const r of p.latestReviews.nodes) if (r.author && isCodex(r.author.login) && r.submittedAt) seen.push({ at: r.submittedAt, current: r.commit?.oid === p.headRefOid });
+  for (const c of p.recentComments?.nodes ?? []) if (c.author && isCodex(c.author.login)) seen.push({ at: c.createdAt, current: !head || Date.parse(c.createdAt) >= Date.parse(head) });
+  return seen.sort((a, b) => Date.parse(b.at) - Date.parse(a.at))[0] ?? null;
+}
+
+interface RawLinked {
+  number: number; title: string; url: string; state: 'OPEN' | 'MERGED' | 'CLOSED'; isDraft: boolean; headRefName: string; updatedAt: string;
+  mergeable: 'MERGEABLE' | 'CONFLICTING' | 'UNKNOWN'; author: { login: string } | null; repository: { nameWithOwner: string };
+  commits: { nodes: { commit: { statusCheckRollup: { state: string } | null } }[] };
+}
+
+export function toLinked(p: RawLinked): LinkedPr {
+  const rollup = p.commits.nodes[0]?.commit.statusCheckRollup?.state;
+  return {
+    repo: p.repository.nameWithOwner, number: p.number, title: p.title, author: p.author?.login ?? 'ghost', url: p.url,
+    state: p.state === 'MERGED' ? 'merged' : p.state === 'CLOSED' ? 'closed' : p.isDraft ? 'draft' : 'open',
+    headRef: p.headRefName, updatedAt: p.updatedAt,
+    conflicts: p.mergeable === 'UNKNOWN' ? null : p.mergeable === 'CONFLICTING',
+    checks: !rollup ? 'none' : rollup === 'SUCCESS' ? 'passing' : rollup === 'PENDING' || rollup === 'EXPECTED' ? 'running' : 'failing',
   };
 }
 
@@ -502,13 +561,19 @@ export function mergeMethods(r: { squashMergeAllowed: boolean; mergeCommitAllowe
   return out.length ? out : ['merge'];
 }
 
+const resultOf = (c: RawContext) => (c.__typename === 'CheckRun' ? (c.status === 'COMPLETED' ? c.conclusion : 'PENDING') : c.state);
+const verdictOf = (c: RawContext): 'passed' | 'pending' | 'failed' => {
+  const result = resultOf(c);
+  return result === 'SUCCESS' || result === 'NEUTRAL' || result === 'SKIPPED' ? 'passed' : result === 'PENDING' || result === 'EXPECTED' || result === null ? 'pending' : 'failed';
+};
+
 export function tally(contexts: RawContext[]): ChecksTally {
   const t: ChecksTally = { passed: 0, failed: 0, pending: 0, total: contexts.length };
-  for (const c of contexts) {
-    const result = c.__typename === 'CheckRun' ? (c.status === 'COMPLETED' ? c.conclusion : 'PENDING') : c.state;
-    if (result === 'SUCCESS' || result === 'NEUTRAL' || result === 'SKIPPED') t.passed++;
-    else if (result === 'PENDING' || result === 'EXPECTED' || result === null) t.pending++;
-    else t.failed++;
-  }
+  for (const c of contexts) t[verdictOf(c)]++;
   return t;
+}
+
+/** The failed checks by name, each once. */
+export function failingNames(contexts: RawContext[]): string[] {
+  return [...new Set(contexts.filter((c) => verdictOf(c) === 'failed').map((c) => (c.__typename === 'CheckRun' ? c.name : c.context) ?? '').filter(Boolean))];
 }

@@ -1,4 +1,4 @@
-import type { Draft, MergeMethod, PrDetail, PrSummary, ReviewEvent } from './protocol';
+import type { Draft, LinkedPr, MergeMethod, PrDetail, PrSummary, ReviewEvent } from './protocol';
 import type { Budget } from './refresh';
 import type { DataSource, Sent } from './source';
 
@@ -26,14 +26,15 @@ export class SharedSource implements DataSource {
   invalidate(): void { this.cache = null; }
   budget(): Budget | null { return this.inner.budget?.() ?? null; }
   viewer(): Promise<string> { return this.inner.viewer(); }
-  getBrief(repo: string, number: number): Promise<unknown> { return this.inner.getBrief?.(repo, number) ?? Promise.resolve(null); }
+  /** Undefined when the source can't look across repositories, so callers can tell that from an empty result. */
+  get listLinked(): ((owners: string[]) => Promise<LinkedPr[]>) | undefined { return this.inner.listLinked ? (owners) => this.inner.listLinked!(owners) : undefined; }
   getPr(repo: string, number: number, sinceSha: string | null): Promise<PrDetail> { return this.inner.getPr(repo, number, sinceSha); }
   setViewed(pr: PrDetail, path: string, viewed: boolean): Promise<void> { return this.inner.setViewed(pr, path, viewed); }
   approve(pr: PrDetail): Promise<void> { return this.inner.approve(pr); }
   merge(pr: PrDetail, method: MergeMethod): Promise<void> { return this.inner.merge(pr, method); }
   updateBranch(pr: PrDetail): Promise<void> { return this.inner.updateBranch(pr); }
   markReady(pr: PrDetail): Promise<void> { return this.inner.markReady(pr); }
-  comment(pr: PrDetail, body: string): Promise<void> { return this.inner.comment(pr, body); }
+  comment(pr: Pick<PrSummary, 'repo' | 'number'>, body: string): Promise<void> { return this.inner.comment(pr, body); }
   editComment(pr: PrDetail, url: string, body: string): Promise<void> { return this.inner.editComment(pr, url, body); }
   submitReview(pr: PrDetail, event: ReviewEvent, body: string, drafts: Draft[]): Promise<Sent> { return this.inner.submitReview(pr, event, body, drafts); }
   commentNow(pr: PrDetail, draft: Draft): Promise<Sent> { return this.inner.commentNow(pr, draft); }

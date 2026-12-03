@@ -27,6 +27,10 @@ body {
   --ok-text: color-mix(in srgb, var(--ok) 50%, var(--ink));
   --bad: var(--vscode-testing-iconFailed, #c72e0f);
   --bad-text: color-mix(in srgb, var(--bad) 68%, var(--ink));
+  /* Small marks need 3:1, not 4.5:1, so they keep more of their hue than the text shades do. */
+  --ok-dot: color-mix(in srgb, var(--ok) 75%, var(--ink));
+  --amber-dot: color-mix(in srgb, var(--amber) 90%, var(--ink));
+  --bad-dot: var(--bad);
   /* Code-style chips (branch, issue): a tint of the text color on the page, so the pair holds in any theme. */
   --chip: color-mix(in srgb, var(--fg) 11%, var(--win));
   --chip-fg: var(--strong);
@@ -45,6 +49,13 @@ body.vscode-dark, body.vscode-high-contrast:not(.vscode-high-contrast-light) {
   --amber-text: color-mix(in srgb, var(--amber) 88%, var(--ink));
   --ok-text: color-mix(in srgb, var(--ok) 90%, var(--ink));
   --bad-text: color-mix(in srgb, var(--bad) 72%, var(--ink));
+  --ok-dot: var(--ok);
+  --amber-dot: var(--amber);
+}
+/* High contrast themes draw every boundary with their contrast border; a tint of the text colour is too faint there. */
+body.vscode-high-contrast {
+  --line-2: var(--vscode-contrastBorder, var(--fg));
+  --btn-line: var(--vscode-button-border, var(--vscode-contrastBorder, var(--fg)));
 }
 * { box-sizing: border-box }
 html, body { height: 100%; margin: 0; padding: 0 }
@@ -54,217 +65,143 @@ button, select, textarea { font: inherit; color: inherit }
 button { background: transparent; border: 0; padding: 0; text-align: left; cursor: pointer }
 button:disabled { cursor: default }
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px }
-h1, h2, p, dl, dd { margin: 0 }
+h1, h2, h3, p, ul { margin: 0 }
+ul { padding: 0; list-style: none }
 h2 { font-size: 13px; font-weight: 600; color: var(--strong) }
 b { font-weight: 600; color: var(--strong) }
-.mono, .ref, .chip, .sev { font-family: var(--mono) }
 .mu { color: var(--muted) }
-.ok { color: var(--ok-text) } .bad { color: var(--bad-text) } .warn { color: var(--amber-text) } .need { color: var(--amber-text) }
-.grow { flex: 1 1 0 }
+.mono { font-family: var(--mono) }
+/* For screen readers only: the column a fact belongs to, which sighted readers get from the heading above. */
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
 
-.ico { width: 14px; height: 14px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
-.ico.thick { stroke-width: 3 }
-.oct { width: 14px; height: 14px; flex: 0 0 auto; fill: currentColor }
-.tw { display: flex; color: var(--muted); transition: transform .12s }
-.tw.open { transform: rotate(90deg) }
-.tw.up { transform: rotate(-90deg) } .tw.up.open { transform: rotate(90deg) }
-.spin { display: inline-block; width: 12px; height: 12px; margin-right: 8px; border: 2px solid var(--line-2); border-top-color: var(--link); border-radius: 50%; vertical-align: -2px; animation: spin .9s linear infinite }
-@keyframes spin { to { transform: rotate(360deg) } }
-@media (prefers-reduced-motion: reduce) { .spin { animation: none } .tw { transition: none } }
-
-/* Layout: one pull request fills the panel (the sidebar is the list); the bar stays at the bottom. */
-.rd { height: 100%; display: flex; overflow: hidden }
-.pane { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
-.scroll { flex: 1 1 0; min-height: 0; overflow-y: auto }
-.pad { max-width: 1160px; margin: 0 auto; padding: 24px 32px 56px; display: flex; flex-direction: column; gap: 20px }
-.cols { display: flex; flex-wrap: wrap; gap: 28px; align-items: flex-start }
-.main { flex: 999 1 460px; min-width: 0; display: flex; flex-direction: column; gap: 10px }
-.about { flex: 1 0 280px; max-width: 340px; display: flex; flex-direction: column; gap: 12px }
-.empty, .none { color: var(--muted) }
-.empty { padding: 120px 24px; text-align: center }
-.none { padding: 4px 8px 8px; font-size: 12px }
-.err { margin: 16px 32px 0; padding: 10px 12px; border: 1px solid var(--bad); border-radius: 6px; display: flex; gap: 12px; align-items: center; justify-content: space-between }
-
-/* How it works: three numbered steps and one button */
-.intro { max-width: 640px; margin: 0 auto; padding-top: 56px }
-.intro header { display: flex; flex-direction: column; gap: 6px }
-.steps { list-style: none; counter-reset: step; margin: 0; padding: 0; border-bottom: 1px solid var(--line) }
-.steps li { counter-increment: step; position: relative; border-top: 1px solid var(--line); padding: 14px 0 14px 40px; display: flex; flex-direction: column; gap: 2px }
-.steps li::before { content: counter(step); position: absolute; left: 0; top: 14px; width: 24px; height: 24px; border: 1px solid var(--line-2); border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: var(--strong) }
-
-.ih:hover, .opt:hover, .ri:hover, .bt:hover { background: var(--hover) }
-.pick select { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer }
-.ref { flex: 0 0 auto; font-size: 11px }
-
-/* The brief */
-.ph { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; justify-content: space-between }
-.pt { flex: 1 1 320px; min-width: 0; display: flex; flex-direction: column; gap: 6px }
-.role { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: center; color: var(--muted) }
-.role span + span::before, .role b + span::before { content: "·"; margin-right: 10px }
-h1 { font-size: 20px; font-weight: 600; line-height: 1.25; letter-spacing: -.01em; color: var(--strong) }
-.pmeta { display: inline-flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; font-size: 12px; color: var(--muted) }
-.lnk { color: var(--link); display: inline-flex; gap: 6px; align-items: center; font-size: 12px }
-.lnk:hover { text-decoration: underline }
+/* Three levels of action, one height. Primary: the one thing to do on the screen. Secondary: an action that isn't
+   the main one. Link: everything else. A field (the select) is drawn as a field, never as a button. */
+.btn { height: 28px; padding: 0 12px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--btn2-fg); background: var(--btn2); border: 1px solid var(--line-2); border-radius: 4px }
+.btn:hover:not(:disabled) { background: color-mix(in srgb, var(--fg) 8%, var(--btn2)) }
+.btn.primary { color: var(--btn-fg); background: var(--btn); border-color: var(--btn-line); font-weight: 600 }
+.btn.primary:hover:not(:disabled) { background: var(--vscode-button-hoverBackground, color-mix(in srgb, var(--btn) 88%, var(--ink))) }
+.btn:disabled, .lnk:disabled { opacity: .5 }
+.lnk { min-height: 28px; display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; color: var(--link) }
+.lnk:hover:not(:disabled) { text-decoration: underline }
 .lnk .ico { width: 12px; height: 12px }
-.dh { display: flex; flex-wrap: wrap; gap: 2px 16px; align-items: baseline; justify-content: space-between }
-.tally { font-size: 12px; color: var(--muted) }
+.field { color: var(--muted) }
+/* Underlined, not boxed: several themes give dropdowns and secondary buttons the same fill. */
+.sel { height: 28px; padding: 0 2px; color: var(--fg); background: transparent; border: 0; border-bottom: 1px solid var(--line-2); border-radius: 0 }
+.sel:hover { border-bottom-color: var(--fg) }
+.ico { width: 14px; height: 14px; flex: 0 0 auto; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round }
+.oct { width: 16px; height: 16px; flex: 0 0 auto; fill: currentColor }
+/* Marks use the text shades of each status colour: a theme picks its raw ones for large icons, and several are too pale at this size. */
+.st-open { color: var(--ok-text) } .st-draft { color: var(--muted) } .st-merged { color: color-mix(in srgb, var(--merged) 80%, var(--ink)) } .st-closed { color: var(--bad-text) }
+.sp { flex: 1 1 0 }
+
+/* The page: a header, the tabs, then the list, in one column that uses the panel's width up to a readable limit. */
+.desk { max-width: 1320px; margin: 0 auto; padding: 16px 24px 48px; display: flex; flex-direction: column }
+.top { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center; min-height: 28px }
+.meta { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: center }
+.top h1 { font-size: 15px; font-weight: 600; color: var(--strong) }
+.tag { font-size: 11px; line-height: 18px; padding: 0 8px; border: 1px solid var(--line-2); border-radius: 9px; color: var(--muted) }
+.banner { margin-top: 12px; padding: 6px 12px; display: flex; gap: 16px; align-items: center; justify-content: space-between; border: 1px solid var(--line-2); border-radius: 4px }
+.banner.bad { border-color: var(--bad) }
+.bar { margin-top: 12px; display: flex; flex-wrap: wrap; gap: 0 8px; align-items: center; border-bottom: 1px solid var(--line) }
+.tabs { display: flex; gap: 20px }
+.tab { height: 36px; display: inline-flex; align-items: center; gap: 6px; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px }
+.tab:hover { color: var(--strong) }
+.tab.on { color: var(--strong); font-weight: 600; border-bottom-color: var(--focus) }
+.tn { font-size: 11px; font-weight: 400; line-height: 16px; min-width: 18px; padding: 0 5px; text-align: center; border-radius: 8px; color: var(--chip-fg); background: var(--chip) }
+.empty { padding: 32px 0; color: var(--muted); max-width: 64ch }
+
+/* Pull requests: one grid shared by the column headings and every row, so each fact sits in the same place. */
+.scroll { overflow-x: auto }
+/* The next step sits beside the title: it is what the reader came for. The five facts follow. */
+.cols, .row { display: grid; grid-template-columns: 16px minmax(200px, 1fr) minmax(128px, 208px) 88px 104px 112px minmax(120px, 176px) 92px 14px; column-gap: 16px; align-items: center }
+.cols { padding: 12px 8px 6px; font-size: 12px; color: var(--muted) }
+.grp + .grp { margin-top: 8px }
+.gh { display: flex; gap: 12px; align-items: center; min-height: 36px; padding-right: 8px; border-top: 1px solid var(--line) }
+.gh h2 { flex: 1 1 0; min-width: 0; display: flex; font-weight: 400 }
+.gt { flex: 1 1 0; min-height: 36px; display: flex; gap: 8px; align-items: center; padding: 0 8px }
+/* Rows and group headings sit flush with a scrolling box, which would clip a ring drawn outside them. */
+.row:focus-visible, .gt:focus-visible { outline-offset: -2px }
+.gt:hover .gl { text-decoration: underline }
+.gl { font-weight: 600; color: var(--strong) }
+.gc { color: var(--muted) }
+.gc.warn { color: var(--amber-text) }
+.chev { color: var(--muted); transition: transform .12s }
+[aria-expanded="true"] > .chev { transform: rotate(90deg) }
+.item { border-top: 1px solid var(--line) }
+.row { width: 100%; padding: 8px }
+.row:hover, .item.open > .row { background: var(--hover) }
+.t { min-width: 0; display: flex; flex-direction: column; gap: 1px }
+.t1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--strong) }
+.t2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted) }
+.flags { display: none }
+.c { min-width: 0; display: flex; gap: 6px; align-items: center; white-space: nowrap }
+.ct { overflow: hidden; text-overflow: ellipsis }
+/* The usual state is quiet, so the eye lands on what's wrong or waiting. Weight carries it as well as colour:
+   in some light themes the quiet and the strong text colours are the same. */
+.c.off, .c.ok { color: var(--muted) }
+.c.bad, .c.warn { color: var(--strong); font-weight: 600 }
+/* Colour is never the only signal: every dot sits beside its word, and "nothing to report" is a hollow ring. */
+.dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--muted) }
+.dot.ok { background: var(--ok-dot) } .dot.bad { background: var(--bad-dot) } .dot.warn { background: var(--amber-dot) }
+.dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--muted) }
+/* On a row, what's fine is grey: amber and red are the only strong colours in the list. The open row, where
+   each fact is read on its own, keeps green for what's fine. */
+.row .dot.ok, .lr .dot.ok { background: var(--muted) }
+.row .st-open { color: var(--muted) }
+.nx { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted) }
+.nx.you { color: var(--strong); font-weight: 600 }
+
+/* An open row: the same facts in full on the left, and what Claude would be asked on the right. */
+.detail { display: flex; flex-wrap: wrap; gap: 20px 40px; padding: 12px 8px 20px 40px }
+.col { flex: 1 1 340px; min-width: 0; display: flex; flex-direction: column; gap: 8px }
+.cap { font-size: 12px; font-weight: 400; color: var(--muted) }
+.lines { display: flex; flex-direction: column; gap: 6px }
+.ln { display: flex; gap: 8px; align-items: baseline }
+.ln .dot { position: relative; top: -1px }
+.lt { flex: 0 1 auto; min-width: 0 }
+.l1 { color: var(--strong) }
+.l2 { color: var(--muted) }
+.ln .lnk { min-height: 0 }
+.prompt { padding: 10px 12px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere }
 .note { font-size: 12px; color: var(--muted) }
-.note .lnk { display: inline }
-.items { border: 1px solid var(--line); border-radius: 8px; overflow: hidden }
-.item + .item { border-top: 1px solid var(--line) }
-.item.flash { box-shadow: inset 0 0 0 2px var(--focus) }
-.ih { width: 100%; padding: 10px 12px; display: flex; gap: 10px; align-items: center }
-.st { flex: 0 0 14px; display: flex; align-items: center; justify-content: center; color: var(--muted) }
-.st.ok { color: var(--ok-text) } .st.bad { color: var(--bad-text) } .st.warn { color: var(--amber-text) }
-.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--amber) }
-.dot.quiet { background: var(--line-2) }
-.it { flex: 1 1 0; min-width: 0 } .it.b { font-weight: 600; color: var(--strong) }
-.out { flex: 0 1 auto; max-width: 46%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted) }
-.out.need { font-weight: 600; color: var(--amber-text) }
-.body { padding: 8px 16px 16px 36px; display: flex; flex-direction: column; gap: 12px }
-.kind { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: center; font-size: 12px; color: var(--muted) }
-.kind b { color: var(--fg) }
-.sev { font-size: 11px; padding: 0 5px; border: 1px solid var(--line-2); border-radius: 3px }
-/* The part that asks for action: a fill, and an amber edge for as long as the decision is waiting. */
-.act { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; display: flex; flex-direction: column; gap: 12px }
-.act.wait { box-shadow: inset 3px 0 0 var(--amber) }
-.opts { display: flex; flex-direction: column; gap: 4px }
-.opt { width: 100%; border: 1px solid transparent; border-radius: 6px; padding: 10px 12px; display: flex; gap: 12px; align-items: flex-start }
-.opt.rec { border-color: var(--line-2) }
-.opt.on { background: var(--tint); border-color: var(--focus) }
-.radio { flex: 0 0 14px; height: 14px; margin-top: 3px; border: 1.5px solid var(--muted); border-radius: 50%; display: flex; align-items: center; justify-content: center }
-.opt.on .radio { border-color: var(--focus) }
-.opt.on .radio::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--focus) }
-.ot { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
-.pill { flex: 0 0 auto; font-size: 11px; font-weight: 600; line-height: 18px; color: var(--strong); border: 1px solid var(--line-2); border-radius: 10px; padding: 0 8px }
-.field { display: flex; flex-direction: column; gap: 6px }
-.field label { font-size: 12px; font-weight: 600; color: var(--strong) }
-textarea { width: 100%; min-height: 56px; resize: vertical; line-height: 1.5; background: var(--input); border: 1px solid var(--line-2); border-radius: 4px; padding: 6px 8px }
-.more { align-self: flex-start; color: var(--muted); display: inline-flex; gap: 6px; align-items: center }
-.more .mono { font-size: 12px }
-.evs { display: flex; flex-direction: column; gap: 8px }
-.hact { margin-top: 4px; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center }
-.hint { font-size: 12px; color: var(--muted) }
-.btn { color: var(--btn2-fg); background: var(--btn2); border: 1px solid var(--line-2); border-radius: 4px; padding: 4px 12px; text-align: center }
-.btn.primary { color: var(--btn-fg); background: var(--btn); border-color: var(--btn-line); font-weight: 600; padding: 7px 16px; min-height: 34px }
-.btn:disabled { opacity: .45 }
-.btn.pick { position: relative; min-height: 34px; padding: 7px 10px; display: inline-flex; gap: 6px; align-items: center }
+.acts { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center }
 
-/* What you approve, shown before you approve it: the code change and the words that will be posted */
-.more.sub { margin: 2px 0 6px 38px; font-size: 12px }
-.sub { margin: 0 0 8px 38px }
-.shown { display: flex; flex-direction: column; gap: 6px }
-.sl { font-size: 12px; font-weight: 600; color: var(--strong) }
-.diff { border: 1px solid var(--line); border-radius: 6px; overflow-x: auto; background: var(--win); font-family: var(--mono); font-size: 12px; line-height: 20px }
-.diff + .diff { margin-top: 8px }
-.dpath { padding: 4px 10px; border-bottom: 1px solid var(--line); color: var(--muted) }
-.dl { display: flex; min-width: max-content }
-.dl.add { background: var(--vscode-diffEditor-insertedLineBackground, rgba(155, 185, 85, .2)) }
-.dl.del { background: var(--vscode-diffEditor-removedLineBackground, rgba(255, 0, 0, .12)) }
-.dn { flex: 0 0 40px; padding-right: 8px; text-align: right; color: var(--muted); user-select: none }
-.dm { flex: 0 0 14px; color: var(--muted); user-select: none }
-.dt { white-space: pre; padding-right: 12px }
-.quote { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--win) }
-.foot { display: flex; flex-wrap: wrap; gap: 4px 20px; align-items: center; justify-content: space-between }
-.askrow { display: inline-flex; gap: 8px; align-items: center; font-size: 12px }
-.chat { flex: 0 0 auto; display: flex; color: var(--muted) }
-.chat .oct { width: 12px; height: 12px }
+/* Linked work: one bordered block per piece of work. */
+.lead { margin: 16px 0; color: var(--muted); max-width: 72ch }
+.lg { border: 1px solid var(--line); border-radius: 4px; overflow: hidden }
+.lg + .lg { margin-top: 16px }
+.lgh { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; padding: 8px 7px; background: var(--card) }
+.lgh .btn { display: block; max-width: 100%; line-height: 26px; overflow: hidden; text-overflow: ellipsis }
+.lgh .mu { flex: 1 1 200px }
+.lid { font-family: var(--mono); font-size: 13px; font-weight: 600; color: var(--strong) }
+.lgs { padding: 8px 7px; border-top: 1px solid var(--line); color: var(--strong) }
+.lr { display: grid; grid-template-columns: 16px minmax(96px, 150px) minmax(0, 1fr) minmax(80px, 140px) minmax(120px, 200px); column-gap: 16px; align-items: center; min-height: 34px; padding: 3px 7px; border-top: 1px solid var(--line); color: var(--muted) }
+.lref { min-height: 0; min-width: 0; font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; display: block; text-align: left }
+.ltitle, .lwho, .lnote { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.lr.live .ltitle { color: var(--strong); font-weight: 600 }
+.lnote.c { font-weight: 400 }
+.lr.live .lnote { color: var(--fg) }
+.lr.live .lnote.bad { color: var(--strong); font-weight: 600 }
+.lmore { padding: 7px 7px 8px 39px; border-top: 1px solid var(--line); color: var(--muted) }
 
-/* Not analyzed yet: what's fine in one line, then one list of what's still open, with its button on the list */
-.fine { display: flex; gap: 10px; align-items: flex-start; padding: 0 12px; font-size: 12px; color: var(--muted) }
-.fine .st { margin-top: 3px }
-.dh.sec { margin-top: 18px }
-.or + .or, .or + .of, .fl + .of { border-top: 1px solid var(--line) }
-.orh { padding: 10px 12px; display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center }
-.ort { flex: 1 1 220px; min-width: 0; display: flex; flex-direction: column }
-.ort span { font-size: 12px; color: var(--muted) }
-.ort span span { font-size: inherit }
-.ort .warn { color: var(--amber-text) }
-.ora { flex: 0 0 auto; display: inline-flex; flex-wrap: wrap; gap: 6px 10px; align-items: center }
-.or.settled .ort b { font-weight: 400; color: var(--muted) }
-.ck { flex: 0 0 14px; width: 14px; height: 14px; margin: 0; accent-color: var(--btn); cursor: pointer }
-.of { padding: 10px 12px; background: var(--card); display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; justify-content: space-between }
-.of .hint { flex: 1 1 240px }
-.btn.sm { padding: 2px 10px; font-size: 12px; display: inline-flex; gap: 4px; align-items: center }
-.btn.sm .tw { color: inherit }
-.btn.sm .ico { width: 12px; height: 12px }
-.btn.pick.sm { min-height: 0; padding: 2px 8px }
-/* What's inside a row: the threads, the comments, your agent's private findings */
-.fl { border-top: 1px solid var(--line); padding: 4px 12px 8px 36px; display: flex; flex-direction: column }
-.fi { padding: 6px 0; display: flex; gap: 10px; align-items: baseline }
-.fi + .fi { border-top: 1px solid var(--line) }
-.fit { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
-.fit .mono { font-size: 12px; color: var(--muted) }
-.fi > .mu { flex: 0 0 auto; font-size: 12px }
-.fi .lnk, .fi .btn { flex: 0 0 auto }
-.fl .of { margin: 8px 0 0; padding: 8px 0 0; background: transparent }
-.sev.bad { color: var(--bad-text); border-color: currentColor } .sev.warn { color: var(--amber-text); border-color: currentColor }
-.sev.none { border-color: transparent; min-width: 26px }
-.fi .sev { flex: 0 0 auto }
-.quote.pre { white-space: pre-wrap; font-size: 12px; margin: 6px 0 }
-.backl { align-self: flex-start; color: var(--muted) }
-.backl:hover { color: var(--link) }
-.rcl { flex: 0 0 auto }
-.rc { flex: 1 1 260px; min-height: 34px }
-
-/* Home: every pull request, grouped by what it needs */
-.home { gap: 16px }
-.hc { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center }
-.seg { display: inline-flex; border: 1px solid var(--line-2); border-radius: 4px; overflow: hidden }
-.sg { padding: 2px 12px; font-size: 12px; color: var(--muted) }
-.sg + .sg { border-left: 1px solid var(--line-2) }
-.sg.on { background: var(--sel); color: var(--strong); font-weight: 600 }
-.sg:hover, .hr:hover, .hgb:hover { background: var(--hover) }
-.hgrp { display: flex; flex-direction: column; gap: 6px }
-.hg { display: flex; gap: 12px; align-items: center; justify-content: space-between }
-.hgb { border-radius: 4px; padding: 4px 8px 4px 2px; display: inline-flex; gap: 8px; align-items: center }
-.hgb .mu { font-size: 12px }
-.hr { width: 100%; padding: 10px 12px; display: flex; gap: 12px; align-items: center }
-.hr + .hr { border-top: 1px solid var(--line) }
-.hi { flex: 0 0 14px; display: flex; color: var(--ok-text) }
-.hi.bad { color: var(--bad-text) } .hi.warn { color: var(--amber-text) } .hi.mu { color: var(--muted) } .hi.merged { color: var(--merged) }
-.ht { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
-.ht b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
-.hs { display: flex; flex-wrap: wrap; gap: 0 8px; font-size: 12px; color: var(--muted) }
-.hs span + span::before { content: "·"; margin-right: 8px; color: var(--muted) }
-.hs .mono { font-size: 11px }
-.hu { flex: 0 0 auto; font-size: 12px; color: var(--muted) }
-.notice { border: 1px solid var(--line-2); border-radius: 6px; padding: 8px 12px; display: flex; gap: 12px; align-items: baseline; justify-content: space-between }
-
-/* About this pull request */
-.about dl { border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); padding: 12px 0; display: flex; flex-direction: column; gap: 8px }
-.fact { display: flex; gap: 12px; align-items: baseline }
-.fact dt { flex: 0 0 68px; font-size: 12px; color: var(--muted) }
-.fact dd { flex: 1 1 0; min-width: 0; display: flex; flex-wrap: wrap; gap: 2px 6px; align-items: baseline }
-.av { width: 18px; height: 18px; border-radius: 50%; background: var(--line-2); color: var(--strong); font-size: 10px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center }
-.chip { font-size: 12px; color: var(--chip-fg); background: var(--chip); border-radius: 4px; padding: 0 6px }
-.chip.copy { display: inline-flex; gap: 6px; align-items: center }
-.chip.copy .ico { width: 12px; height: 12px; color: var(--muted) }
-.chip.copy:hover { background: var(--sel) }
-.fresh { display: flex; flex-wrap: wrap; gap: 2px 12px; align-items: center; justify-content: space-between; font-size: 12px; color: var(--muted) }
-
-/* The bar: the request, and the screen's one main button */
-.bar { flex: 0 0 auto; border-top: 1px solid var(--line-2); background: var(--card); padding: 10px 32px; display: flex; flex-direction: column; gap: 8px }
-.barrow { width: 100%; max-width: 1096px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center }
-.bt { flex: 0 0 auto; border-radius: 4px; padding: 6px 4px; display: flex; gap: 8px; align-items: center }
-.bt .mu, .barnote { font-size: 12px }
-.warnb { flex: 0 0 auto; font-size: 12px; color: var(--amber-text); display: inline-flex; gap: 5px; align-items: center }
-.warnb .oct { width: 12px; height: 12px }
-.barnote { flex: 1 1 0; min-width: 0; text-align: right; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.req { width: 100%; max-width: 1096px; margin: 0 auto; max-height: 40vh; overflow-y: auto; display: flex; flex-direction: column }
-.ri { width: 100%; border-top: 1px solid var(--line); border-radius: 4px; padding: 8px 4px; display: flex; gap: 10px; align-items: center }
-.ri:first-child { border-top: 0 }
-.rk, .rg { flex: 0 0 14px; display: flex; color: var(--muted) }
-.rg .ico { width: 12px; height: 12px }
-.rtx { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column }
-.rt1, .rt2 { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
-.rt1 { color: var(--strong) } .rt1.need { color: var(--amber-text) }
-.rt2 { font-size: 12px; color: var(--muted) }
-.reqnote { display: none; padding: 6px 4px 0; font-size: 12px; color: var(--muted) }
+/* A narrow panel (beside the code) keeps the title and the next step; the five facts are in the open row. */
+@media (max-width: 1100px) {
+  .cols, .row { grid-template-columns: 16px minmax(0, 1fr) minmax(96px, 200px) 14px }
+  .cols > .c, .row > .c { display: none }
+  /* What's wrong or waiting stays on the row, under the title; what's fine is in the open row. */
+  .flags { display: flex; flex-wrap: wrap; gap: 0 12px; margin-top: 2px; font-size: 12px }
+  .lr { grid-template-columns: 16px minmax(96px, 150px) minmax(0, 1fr) minmax(96px, 160px) }
+  .lwho { display: none }
+}
+@media (max-width: 560px) {
+  .desk { padding: 12px 12px 40px }
+  .detail { padding-left: 8px }
+  .lr { grid-template-columns: 16px minmax(0, 1fr); row-gap: 0; padding: 6px 7px }
+  .ltitle, .lnote { grid-column: 2 }
+}
+@media (prefers-reduced-motion: reduce) { .chev { transition: none } }
+/* A tint can't be seen in high contrast: the open row gets the theme's active outline instead. */
+body.vscode-high-contrast .item.open > .row { outline: 1px solid var(--vscode-contrastActiveBorder, var(--focus)); outline-offset: -1px }
 
 .toast { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); max-width: min(560px, 90vw); background: var(--strong); color: var(--win); border-radius: 6px; padding: 8px 14px; font-size: 12px; opacity: 0; pointer-events: none; transition: opacity .15s }
 .toast.show { opacity: 1 }
-
-/* Narrower panels: About drops under the brief; the bar's note moves into the opened request. */
-@media (max-width: 1199px) { .about { max-width: none } .barnote { visibility: hidden } .reqnote { display: block } }
-@media (max-width: 900px) { .pad { padding-left: 20px; padding-right: 20px } .bar { padding-left: 20px; padding-right: 20px } }

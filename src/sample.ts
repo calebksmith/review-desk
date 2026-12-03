@@ -1,9 +1,9 @@
-import type { Draft, MergeMethod, PrDetail, PrSummary, ReviewEvent, Reviewer } from './protocol';
+import type { Draft, LinkedPr, MergeMethod, PrDetail, PrSummary, ReviewEvent, Reviewer } from './protocol';
+import { isCodex } from './rounds';
 import { ago, decide, file, pass, say, sized, type SamplePr } from './sample-kit';
 import { countFindings } from './conversation';
 import { EVERYTHING } from './scope';
 import { parseDependsOn, parseLinear } from './signals';
-import { sampleBrief } from './sample-briefs';
 import { teamSeed } from './sample-team';
 import type { DataSource, Sent } from './source';
 
@@ -221,7 +221,24 @@ export class SampleSource implements DataSource {
 
   async viewer(): Promise<string> { return this.me; }
 
-  async getBrief(repo: string, number: number): Promise<unknown> { return sampleBrief(repo, number); }
+  /** The team sample has one piece of work in three repositories and one that shares only a branch name. */
+  async listLinked(): Promise<LinkedPr[]> {
+    if (this.kind !== 'team') return [];
+    const pr = (repo: string, number: number, title: string, author: string, state: LinkedPr['state'], headRef: string, min: number, extra: Partial<LinkedPr> = {}): LinkedPr =>
+      ({ repo: `acme/${repo}`, number, title, author, url: `https://github.com/acme/${repo}/pull/${number}`, state, headRef, updatedAt: ago(min), conflicts: false, checks: 'passing', ...extra });
+    return [
+      pr('storefront', 118, 'ENG-412 | Saved carts: restore a cart on sign-in', this.me, 'open', 'eng-412-saved-carts', 40, { checks: 'failing' }),
+      pr('api', 311, 'ENG-412 | Saved carts: store and return a cart per customer', 'priya', 'merged', 'eng-412-saved-carts-api', 300),
+      pr('schema', 64, 'ENG-412 | Saved carts: carts table and index', 'priya', 'merged', 'eng-412-saved-carts-schema', 900),
+      pr('config', 27, 'ENG-412 | Saved carts: turn the feature on for staging', 'sam', 'draft', 'eng-412-saved-carts-flag', 120),
+      pr('storefront', 121, 'ENG-431 | Gift notes: add a note at checkout', 'sam', 'open', 'eng-431-gift-notes', 200, { conflicts: true }),
+      pr('api', 315, 'ENG-431 | Gift notes: accept and store a note', 'sam', 'open', 'eng-431-gift-notes', 220),
+      pr('api', 309, 'ENG-398 | Node 22: update the runtime', 'priya', 'merged', 'eng-398-node-22', 4000),
+      pr('storefront', 109, 'Lint: share one config', this.me, 'open', 'shared-lint-config', 500),
+      pr('api', 302, 'Lint: share one config', this.me, 'closed', 'shared-lint-config', 700),
+      pr('config', 22, 'Lint: share one config', this.me, 'open', 'shared-lint-config', 520, { checks: 'none' }),
+    ];
+  }
 
   async listPrs(): Promise<PrSummary[]> { return this.prs.map((p) => this.summarize(p)); }
 
@@ -265,7 +282,7 @@ export class SampleSource implements DataSource {
     for (const child of this.prs) if (this.repoOf(child) === this.repoOf(p) && child.base === p.headRef && child.summary.state === 'open') child.base = p.base ?? 'main';
   }
 
-  async comment(pr: PrDetail, body: string): Promise<void> {
+  async comment(pr: Pick<PrSummary, 'repo' | 'number'>, body: string): Promise<void> {
     const html = `<p>${esc(body)}</p>`;
     const p = this.find(pr.repo, pr.number);
     p.conversation.push({ kind: 'comment', comment: { ...say(this.me, 0, html), text: body, url: `https://github.com/#issuecomment-${p.conversation.length + 1}` } });
@@ -309,8 +326,13 @@ export class SampleSource implements DataSource {
     const others = (p.reviewers ?? []).filter((r) => r.login !== this.me || !s.myReview);
     const reviewers: Reviewer[] = s.myReview ? [...others, { login: this.me, state: s.myReview }] : others;
     const open = p.conversation.filter((it) => it.kind === 'thread' && !it.resolved).map((it) => (it.kind === 'thread' ? it.comments[0]?.text ?? '' : ''));
+    const failed = ['failure', 'timed_out', 'cancelled', 'action_required', 'stale'];
+    // Codex's part of the conversation, newest last: its review is current unless a commit came after it.
+    const codexAt = p.conversation.flatMap((it) => (it.kind === 'thread' ? it.comments.slice(0, 1) : [it.comment])).filter((c) => isCodex(c.author)).map((c) => c.createdAt).sort().at(-1);
     return {
       ...s,
+      failing: p.checkRuns.filter((r) => r.status === 'completed' && failed.includes(r.conclusion ?? '')).map((r) => r.name),
+      codex: codexAt ? { at: codexAt, current: !s.headAt || Date.parse(codexAt) >= Date.parse(s.headAt) } : null,
       createdAt: s.createdAt ?? s.updatedAt,
       requestedAt: s.requestedAt ?? null,
       milestone: s.milestone ?? null,
